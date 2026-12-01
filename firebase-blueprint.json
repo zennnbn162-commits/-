@@ -1,0 +1,395 @@
+{
+  "entities": {
+    "Service": {
+      "title": "Service",
+      "description": "Комерційна послуга з каталогу NEXORA DIGITAL LAB",
+      "type": "object",
+      "properties": {
+        "sort_order": { "type": "integer" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "summary": { "type": "string", "maxLength": 600 },
+        "deliverables": { "type": "array" },
+        "price_uah": { "type": "integer" },
+        "billing_type": { "type": "string", "maxLength": 40 },
+        "client_problem": { "type": "string", "maxLength": 800 },
+        "timeline": { "type": "string", "maxLength": 120 },
+        "proposal_template": { "type": "string", "maxLength": 5000 },
+        "cta_label": { "type": "string", "maxLength": 80 },
+        "is_active": { "type": "integer" },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sort_order",
+        "name",
+        "category",
+        "summary",
+        "deliverables",
+        "price_uah",
+        "billing_type",
+        "client_problem",
+        "timeline",
+        "proposal_template",
+        "cta_label",
+        "is_active",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Lead": {
+      "title": "Lead",
+      "description": "Потенційний або активний клієнт у CRM-воронці NEXORA",
+      "type": "object",
+      "properties": {
+        "company_name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "contact_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "contact_info": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "source": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "maxLength": 100 },
+        "needs": { "type": "string", "maxLength": 1500 },
+        "potential_amount": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["Новий", "Контакт", "Переговори", "Пропозиція", "Замовлення", "Оплата"]
+        },
+        "next_action": { "type": "string", "maxLength": 250 },
+        "reminder_at": { "type": "string", "maxLength": 40 },
+        "ai_analysis": { "type": "string", "maxLength": 3000 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "company_name",
+        "contact_name",
+        "contact_info",
+        "source",
+        "category",
+        "needs",
+        "potential_amount",
+        "status",
+        "next_action",
+        "reminder_at",
+        "ai_analysis",
+        "created_at",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeadInteraction": {
+      "title": "LeadInteraction",
+      "description": "Запис взаємодії чи переговорів у картці клієнта",
+      "type": "object",
+      "properties": {
+        "lead_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "author": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "channel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lead_id", "author", "channel", "message", "created_at", "createdAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Комерційна пропозиція та рахунок на оплату з ідемпотентним контролем",
+      "type": "object",
+      "properties": {
+        "invoice_number": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "lead_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "service_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "company_name": { "type": "string", "maxLength": 160 },
+        "contact_info": { "type": "string", "maxLength": 180 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "items": { "type": "array" },
+        "total_amount": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["Чернетка", "Очікує оплати", "Оплачено"]
+        },
+        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ai_proposal_text": { "type": "string", "maxLength": 6000 },
+        "paid_at": { "type": "string", "maxLength": 40 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "invoice_number",
+        "lead_id",
+        "service_id",
+        "company_name",
+        "contact_info",
+        "title",
+        "items",
+        "total_amount",
+        "status",
+        "idempotency_key",
+        "ai_proposal_text",
+        "paid_at",
+        "created_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BotCraftBot": {
+      "title": "BotCraftBot",
+      "description": "Проєкт Telegram-бота або візуального прототипу в BotCraft Studio",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "template": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "tariff": { "type": "string", "enum": ["Start", "Business", "Enterprise"] },
+        "monthly_price": { "type": "integer" },
+        "status": { "type": "string", "enum": ["Чернетка", "Активний", "Призупинено"] },
+        "welcome_message": { "type": "string", "maxLength": 1000 },
+        "preview_image": { "type": "string", "maxLength": 300 },
+        "menu": { "type": "array" },
+        "catalog": { "type": "array" },
+        "orders_count": { "type": "integer" },
+        "has_token": { "type": "integer" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "username",
+        "template",
+        "tariff",
+        "monthly_price",
+        "status",
+        "welcome_message",
+        "preview_image",
+        "menu",
+        "catalog",
+        "orders_count",
+        "has_token",
+        "created_at",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ContentItem": {
+      "title": "ContentItem",
+      "description": "Публікація у планувальнику AI Content Studio",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "topic": { "type": "string", "maxLength": 200 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "content_type": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 5000 },
+        "hashtags": { "type": "string", "maxLength": 400 },
+        "scheduled_date": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["Чернетка", "Заплановано", "Опубліковано"] },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "topic",
+        "platform",
+        "content_type",
+        "body",
+        "hashtags",
+        "scheduled_date",
+        "status",
+        "created_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdCampaign": {
+      "title": "AdCampaign",
+      "description": "Рекламна кампанія з підтвердженням бюджету",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "objective": { "type": "string", "maxLength": 80 },
+        "audience": { "type": "string", "maxLength": 240 },
+        "daily_budget": { "type": "integer" },
+        "total_budget": { "type": "integer" },
+        "status": { "type": "string", "enum": ["Очікує підтвердження", "Активна", "Призупинено"] },
+        "budget_confirmed": { "type": "integer" },
+        "clicks": { "type": "integer" },
+        "impressions": { "type": "integer" },
+        "conversions": { "type": "integer" },
+        "spent": { "type": "integer" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "platform",
+        "objective",
+        "audience",
+        "daily_budget",
+        "total_budget",
+        "status",
+        "budget_confirmed",
+        "clicks",
+        "impressions",
+        "conversions",
+        "spent",
+        "created_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AutomationRule": {
+      "title": "AutomationRule",
+      "description": "Сценарій бізнес-автоматизації Тригер -> Умова -> Дія",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "trigger_event": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "condition_desc": { "type": "string", "maxLength": 250 },
+        "action_type": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "is_enabled": { "type": "integer" },
+        "runs_count": { "type": "integer" },
+        "last_run_at": { "type": "string", "maxLength": 40 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "trigger_event",
+        "condition_desc",
+        "action_type",
+        "is_enabled",
+        "runs_count",
+        "last_run_at",
+        "created_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AutomationLog": {
+      "title": "AutomationLog",
+      "description": "Журнал виконання сценаріїв автоматизації",
+      "type": "object",
+      "properties": {
+        "rule_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "rule_name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "trigger_event": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "retries": { "type": "integer" },
+        "detail": { "type": "string", "maxLength": 600 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "rule_id",
+        "rule_name",
+        "trigger_event",
+        "status",
+        "retries",
+        "detail",
+        "created_at",
+        "createdAt"
+      ]
+    },
+    "IoTMobileProject": {
+      "title": "IoTMobileProject",
+      "description": "Проєкт Mobile & IoT екосистеми NEXORA",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "client_name": { "type": "string", "maxLength": 140 },
+        "device_type": { "type": "string", "maxLength": 120 },
+        "status": {
+          "type": "string",
+          "enum": ["Проєктування", "Розробка", "Тестування", "У продакшені"]
+        },
+        "telemetry_endpoint": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "platform",
+        "client_name",
+        "device_type",
+        "status",
+        "telemetry_endpoint",
+        "notes",
+        "created_at",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SystemBootstrap": {
+      "title": "SystemBootstrap",
+      "description": "Стан початкового заповнення каталогу та кампанії",
+      "type": "object",
+      "properties": {
+        "bootstrapped": { "type": "boolean" },
+        "seeded_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bootstrapped", "seeded_at", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/services/{serviceId}": {
+      "schema": { "$ref": "#/entities/Service" },
+      "description": "Комерційний каталог послуг (активні послуги доступні публічно, редагування лише адміністратором)"
+    },
+    "/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/Lead" },
+      "description": "CRM-картки клієнтів (створення дозволено з публічної форми з валідацією, читання і керування лише адміністратором)"
+    },
+    "/leads/{leadId}/interactions/{interactionId}": {
+      "schema": { "$ref": "#/entities/LeadInteraction" },
+      "description": "Історія переговорів і взаємодій по клієнту (лише адміністратор)"
+    },
+    "/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Комерційні пропозиції та рахунки на оплату (лише адміністратор)"
+    },
+    "/botcraft_bots/{botId}": {
+      "schema": { "$ref": "#/entities/BotCraftBot" },
+      "description": "Боти та візуальні прототипи BotCraft Studio (лише адміністратор)"
+    },
+    "/content_items/{itemId}": {
+      "schema": { "$ref": "#/entities/ContentItem" },
+      "description": "Контент-план і публікації AI Content Studio (лише адміністратор)"
+    },
+    "/ad_campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/AdCampaign" },
+      "description": "Рекламні кампанії з контролем підтвердження бюджету (лише адміністратор)"
+    },
+    "/automation_rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/AutomationRule" },
+      "description": "Правила бізнес-автоматизації (лише адміністратор)"
+    },
+    "/automation_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AutomationLog" },
+      "description": "Журнал виконання подій автоматизації (лише адміністратор)"
+    },
+    "/iot_mobile_projects/{projectId}": {
+      "schema": { "$ref": "#/entities/IoTMobileProject" },
+      "description": "Проєкти Mobile & IoT (лише адміністратор)"
+    },
+    "/system/{docId}": {
+      "schema": { "$ref": "#/entities/SystemBootstrap" },
+      "description": "Системний маркер ініціалізації (лише адміністратор)"
+    }
+  }
+}

@@ -1,0 +1,467 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'zennnbn162@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidNonNegInt(val, maxVal) {
+      return val is int && val >= 0 && val <= maxVal;
+    }
+
+    function isValidService(data) {
+      return data.keys().hasAll([
+          'sort_order', 'name', 'category', 'summary', 'deliverables',
+          'price_uah', 'billing_type', 'client_problem', 'timeline',
+          'proposal_template', 'cta_label', 'is_active', 'updated_at',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sort_order', 'name', 'category', 'summary', 'deliverables',
+          'price_uah', 'billing_type', 'client_problem', 'timeline',
+          'proposal_template', 'cta_label', 'is_active', 'updated_at',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidNonNegInt(data.sort_order, 1000)
+        && isValidString(data.name, 1, 140)
+        && isValidString(data.category, 1, 80)
+        && isValidString(data.summary, 0, 600)
+        && data.deliverables is list && data.deliverables.size() <= 12
+        && (data.deliverables.size() == 0 || data.deliverables[0] is string)
+        && isValidNonNegInt(data.price_uah, 10000000)
+        && isValidString(data.billing_type, 1, 40)
+        && isValidString(data.client_problem, 0, 800)
+        && isValidString(data.timeline, 0, 120)
+        && isValidString(data.proposal_template, 0, 5000)
+        && isValidString(data.cta_label, 1, 80)
+        && (data.is_active == 0 || data.is_active == 1)
+        && isValidString(data.updated_at, 0, 40);
+    }
+
+    function isValidLead(data) {
+      return data.keys().hasAll([
+          'company_name', 'contact_name', 'contact_info', 'source',
+          'category', 'needs', 'potential_amount', 'status',
+          'next_action', 'reminder_at', 'ai_analysis',
+          'created_at', 'updated_at', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'company_name', 'contact_name', 'contact_info', 'source',
+          'category', 'needs', 'potential_amount', 'status',
+          'next_action', 'reminder_at', 'ai_analysis',
+          'created_at', 'updated_at', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.company_name, 1, 160)
+        && isValidString(data.contact_name, 1, 120)
+        && isValidString(data.contact_info, 1, 180)
+        && isValidString(data.source, 1, 80)
+        && isValidString(data.category, 1, 100)
+        && isValidString(data.needs, 0, 1500)
+        && isValidNonNegInt(data.potential_amount, 100000000)
+        && data.status in ['Новий', 'Контакт', 'Переговори', 'Пропозиція', 'Замовлення', 'Оплата']
+        && isValidString(data.next_action, 0, 250)
+        && isValidString(data.reminder_at, 0, 40)
+        && isValidString(data.ai_analysis, 0, 3000)
+        && isValidString(data.created_at, 1, 40)
+        && isValidString(data.updated_at, 1, 40);
+    }
+
+    function isValidPublicLeadCreate(data) {
+      return isValidLead(data)
+        && data.status == 'Новий'
+        && data.source == 'Сайт NEXORA'
+        && data.ai_analysis == ''
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidLeadInteraction(data, leadId) {
+      return data.keys().hasAll(['lead_id', 'author', 'channel', 'message', 'created_at', 'createdAt'])
+        && data.keys().hasOnly(['lead_id', 'author', 'channel', 'message', 'created_at', 'createdAt'])
+        && data.lead_id == leadId
+        && isValidString(data.author, 1, 80)
+        && isValidString(data.channel, 1, 60)
+        && isValidString(data.message, 1, 1500)
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll([
+          'invoice_number', 'lead_id', 'service_id', 'company_name',
+          'contact_info', 'title', 'items', 'total_amount', 'status',
+          'idempotency_key', 'ai_proposal_text', 'paid_at',
+          'created_at', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'invoice_number', 'lead_id', 'service_id', 'company_name',
+          'contact_info', 'title', 'items', 'total_amount', 'status',
+          'idempotency_key', 'ai_proposal_text', 'paid_at',
+          'created_at', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.invoice_number, 1, 64)
+        && isValidId(data.lead_id)
+        && isValidString(data.service_id, 1, 64)
+        && isValidString(data.company_name, 0, 160)
+        && isValidString(data.contact_info, 0, 180)
+        && isValidString(data.title, 1, 180)
+        && data.items is list && data.items.size() <= 20
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.total_amount is int && data.total_amount >= 1 && data.total_amount <= 100000000
+        && data.status in ['Чернетка', 'Очікує оплати', 'Оплачено']
+        && isValidString(data.idempotency_key, 1, 120)
+        && isValidString(data.ai_proposal_text, 0, 6000)
+        && isValidString(data.paid_at, 0, 40)
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidBot(data) {
+      return data.keys().hasAll([
+          'name', 'username', 'template', 'tariff', 'monthly_price',
+          'status', 'welcome_message', 'preview_image', 'menu', 'catalog',
+          'orders_count', 'has_token', 'created_at', 'updated_at',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'username', 'template', 'tariff', 'monthly_price',
+          'status', 'welcome_message', 'preview_image', 'menu', 'catalog',
+          'orders_count', 'has_token', 'created_at', 'updated_at',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.name, 1, 120)
+        && isValidString(data.username, 1, 80)
+        && isValidString(data.template, 1, 80)
+        && data.tariff in ['Start', 'Business', 'Enterprise']
+        && isValidNonNegInt(data.monthly_price, 1000000)
+        && data.status in ['Чернетка', 'Активний', 'Призупинено']
+        && isValidString(data.welcome_message, 0, 1000)
+        && isValidString(data.preview_image, 0, 300)
+        && data.menu is list && data.menu.size() <= 20
+        && (data.menu.size() == 0 || data.menu[0] is string)
+        && data.catalog is list && data.catalog.size() <= 30
+        && (data.catalog.size() == 0 || data.catalog[0] is map)
+        && isValidNonNegInt(data.orders_count, 10000000)
+        && (data.has_token == 0 || data.has_token == 1)
+        && isValidString(data.created_at, 1, 40)
+        && isValidString(data.updated_at, 1, 40);
+    }
+
+    function isValidContentItem(data) {
+      return data.keys().hasAll([
+          'title', 'topic', 'platform', 'content_type', 'body',
+          'hashtags', 'scheduled_date', 'status', 'created_at',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'topic', 'platform', 'content_type', 'body',
+          'hashtags', 'scheduled_date', 'status', 'created_at',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.title, 1, 180)
+        && isValidString(data.topic, 0, 200)
+        && isValidString(data.platform, 1, 40)
+        && isValidString(data.content_type, 1, 60)
+        && isValidString(data.body, 1, 5000)
+        && isValidString(data.hashtags, 0, 400)
+        && isValidString(data.scheduled_date, 0, 30)
+        && data.status in ['Чернетка', 'Заплановано', 'Опубліковано']
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidAdCampaign(data) {
+      return data.keys().hasAll([
+          'name', 'platform', 'objective', 'audience',
+          'daily_budget', 'total_budget', 'status', 'budget_confirmed',
+          'clicks', 'impressions', 'conversions', 'spent',
+          'created_at', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'platform', 'objective', 'audience',
+          'daily_budget', 'total_budget', 'status', 'budget_confirmed',
+          'clicks', 'impressions', 'conversions', 'spent',
+          'created_at', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.name, 1, 160)
+        && isValidString(data.platform, 1, 60)
+        && isValidString(data.objective, 0, 80)
+        && isValidString(data.audience, 0, 240)
+        && isValidNonNegInt(data.daily_budget, 10000000)
+        && data.total_budget is int && data.total_budget >= 1 && data.total_budget <= 100000000
+        && data.status in ['Очікує підтвердження', 'Активна', 'Призупинено']
+        && (data.budget_confirmed == 0 || data.budget_confirmed == 1)
+        && (data.status != 'Активна' || data.budget_confirmed == 1)
+        && isValidNonNegInt(data.clicks, 100000000)
+        && isValidNonNegInt(data.impressions, 1000000000)
+        && isValidNonNegInt(data.conversions, 100000000)
+        && isValidNonNegInt(data.spent, 100000000)
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidAutomationRule(data) {
+      return data.keys().hasAll([
+          'name', 'trigger_event', 'condition_desc', 'action_type',
+          'is_enabled', 'runs_count', 'last_run_at', 'created_at',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'trigger_event', 'condition_desc', 'action_type',
+          'is_enabled', 'runs_count', 'last_run_at', 'created_at',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.name, 1, 160)
+        && isValidString(data.trigger_event, 1, 60)
+        && isValidString(data.condition_desc, 0, 250)
+        && isValidString(data.action_type, 1, 80)
+        && (data.is_enabled == 0 || data.is_enabled == 1)
+        && isValidNonNegInt(data.runs_count, 10000000)
+        && isValidString(data.last_run_at, 0, 40)
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidAutomationLog(data) {
+      return data.keys().hasAll([
+          'rule_id', 'rule_name', 'trigger_event', 'status',
+          'retries', 'detail', 'created_at', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'rule_id', 'rule_name', 'trigger_event', 'status',
+          'retries', 'detail', 'created_at', 'createdAt'
+        ])
+        && isValidString(data.rule_id, 1, 128)
+        && isValidString(data.rule_name, 1, 160)
+        && isValidString(data.trigger_event, 1, 60)
+        && isValidString(data.status, 1, 60)
+        && isValidNonNegInt(data.retries, 100)
+        && isValidString(data.detail, 0, 600)
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidIoTProject(data) {
+      return data.keys().hasAll([
+          'name', 'platform', 'client_name', 'device_type', 'status',
+          'telemetry_endpoint', 'notes', 'created_at', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'platform', 'client_name', 'device_type', 'status',
+          'telemetry_endpoint', 'notes', 'created_at', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.name, 1, 160)
+        && isValidString(data.platform, 1, 60)
+        && isValidString(data.client_name, 0, 140)
+        && isValidString(data.device_type, 0, 120)
+        && data.status in ['Проєктування', 'Розробка', 'Тестування', 'У продакшені']
+        && isValidString(data.telemetry_endpoint, 0, 300)
+        && isValidString(data.notes, 0, 1000)
+        && isValidString(data.created_at, 1, 40);
+    }
+
+    function isValidSystemBootstrap(data) {
+      return data.keys().hasAll(['bootstrapped', 'seeded_at', 'createdAt'])
+        && data.keys().hasOnly(['bootstrapped', 'seeded_at', 'createdAt'])
+        && data.bootstrapped is bool
+        && isValidString(data.seeded_at, 1, 40);
+    }
+
+    // --- Collection Rules ---
+
+    // Connection check document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Services Catalog (publicly readable if active; admin full CRUD)
+    match /services/{serviceId} {
+      allow get: if isValidId(serviceId) && (resource.data.is_active == 1 || isAdmin());
+      allow list: if resource.data.is_active == 1 || isAdmin();
+      allow create: if isAdmin() && isValidId(serviceId) && isValidService(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(serviceId) && isValidService(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'summary', 'billing_type', 'client_problem', 'timeline',
+          'proposal_template', 'cta_label', 'price_uah', 'is_active',
+          'deliverables', 'updated_at', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(serviceId);
+    }
+
+    // CRM Leads (PII isolated: public create-only; admin full access)
+    match /leads/{leadId} {
+      allow get: if isAdmin() && isValidId(leadId);
+      allow list: if isAdmin();
+      allow create: if isValidId(leadId) && (
+        isValidPublicLeadCreate(incoming()) ||
+        (isAdmin() && isValidLead(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time)
+      );
+      allow update: if isAdmin() && isValidId(leadId) && isValidLead(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'company_name', 'contact_name', 'contact_info', 'category',
+            'needs', 'potential_amount', 'status', 'next_action',
+            'reminder_at', 'ai_analysis', 'updated_at', 'updatedAt'
+          ])
+        );
+      allow delete: if isAdmin() && isValidId(leadId);
+
+      // Lead Interactions subcollection (Master Gate checks parent lead exists)
+      match /interactions/{interactionId} {
+        allow get: if isAdmin() && isValidId(leadId) && isValidId(interactionId);
+        allow list: if isAdmin();
+        allow create: if isAdmin() && isValidId(leadId) && isValidId(interactionId)
+          && isValidLeadInteraction(incoming(), leadId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/leads/$(leadId));
+        allow delete: if isAdmin() && isValidId(leadId) && isValidId(interactionId);
+      }
+    }
+
+    // Proposals & Invoices
+    match /invoices/{invoiceId} {
+      allow get: if isAdmin() && isValidId(invoiceId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(invoiceId) && isValidInvoice(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/leads/$(incoming().lead_id));
+      allow update: if isAdmin() && isValidId(invoiceId) && isValidInvoice(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().lead_id == existing().lead_id
+        && incoming().idempotency_key == existing().idempotency_key
+        && existing().status != 'Оплачено'
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paid_at', 'updatedAt'])
+        );
+      allow delete: if isAdmin() && isValidId(invoiceId);
+    }
+
+    // BotCraft Bots
+    match /botcraft_bots/{botId} {
+      allow get: if isAdmin() && isValidId(botId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(botId) && isValidBot(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(botId) && isValidBot(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'status', 'tariff', 'monthly_price', 'welcome_message',
+          'preview_image', 'menu', 'catalog', 'orders_count', 'has_token',
+          'updated_at', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(botId);
+    }
+
+    // AI Content Studio Items
+    match /content_items/{itemId} {
+      allow get: if isAdmin() && isValidId(itemId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(itemId) && isValidContentItem(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(itemId) && isValidContentItem(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'scheduled_date', 'title', 'body', 'hashtags', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(itemId);
+    }
+
+    // Ad Campaigns
+    match /ad_campaigns/{campaignId} {
+      allow get: if isAdmin() && isValidId(campaignId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(campaignId) && isValidAdCampaign(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(campaignId) && isValidAdCampaign(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['budget_confirmed', 'status', 'updatedAt'])
+            && incoming().budget_confirmed == 1)
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'spent', 'clicks', 'impressions', 'conversions', 'updatedAt'
+          ])
+        );
+      allow delete: if isAdmin() && isValidId(campaignId);
+    }
+
+    // Automation Rules & Logs
+    match /automation_rules/{ruleId} {
+      allow get: if isAdmin() && isValidId(ruleId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(ruleId) && isValidAutomationRule(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(ruleId) && isValidAutomationRule(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'is_enabled', 'runs_count', 'last_run_at', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(ruleId);
+    }
+
+    match /automation_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAutomationLog(incoming())
+        && incoming().createdAt == request.time;
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // Mobile & IoT Projects
+    match /iot_mobile_projects/{projectId} {
+      allow get: if isAdmin() && isValidId(projectId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(projectId) && isValidIoTProject(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(projectId) && isValidIoTProject(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'telemetry_endpoint', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(projectId);
+    }
+
+    // System bootstrap marker
+    match /system/{docId} {
+      allow get: if isAdmin() && isValidId(docId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(docId) && isValidSystemBootstrap(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(docId) && isValidSystemBootstrap(incoming())
+        && incoming().createdAt == existing().createdAt;
+    }
+  }
+}

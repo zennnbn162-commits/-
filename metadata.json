@@ -1,0 +1,8 @@
+{
+  "name": "NEXORA DIGITAL LAB",
+  "description": "Комерційна цифрова екосистема NEXORA DIGITAL LAB: пошук клієнтів, CRM, AI-агент продажів, BotCraft, маркетинг, контент-студія та бізнес-автоматизація.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
