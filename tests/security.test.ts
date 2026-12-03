@@ -301,6 +301,7 @@ test('HTTP server sets security headers, protects admin endpoints, enforces rate
     ['GET', '/api/integrations'],
     ['GET', '/api/integrations/status'],
     ['GET', '/api/integrations/meta/oauth-url'],
+    ['GET', '/api/bot-hunter'],
     ['POST', '/api/prospects/search'],
     ['POST', '/api/ai/sales-agent'],
   ] as const) {
@@ -427,4 +428,367 @@ test('HTTP server sets security headers, protects admin endpoints, enforces rate
   assert.equal(html.includes("postMessage") && html.includes("targetOrigin"), true);
   assert.doesNotMatch(html, /postMessage\([^;]*,\s*['"]\*['"]\s*\)/);
   assert.equal(html.includes('meta-test-app-secret-value'), false);
+});
+
+test('Firebase Auth diagnostics classify errors, verify project alignment, enforce admin/email_verified, and handle IAM revocation checks safely', async () => {
+  const projectInfo = securityMod.getFirebaseProjectInfo();
+  assert.equal(projectInfo.projectId, 'mesmerizing-valve-9k4jk');
+  assert.equal(projectInfo.placeholderDetected, false);
+
+  // 1 & 2. Valid Google sign-in token for ADMIN_EMAIL passes with revocationChecked=true when supported
+  const adminOkVerifier = {
+    async verifyIdToken(_token: string, checkRevoked?: boolean) {
+      return {
+        uid: 'admin-uid-ok',
+        email: securityMod.ADMIN_EMAIL,
+        email_verified: true,
+        aud: projectInfo.projectId,
+        iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        _checked: Boolean(checkRevoked),
+      };
+    },
+  };
+  const validAdminRes = await securityMod.verifyFirebaseTokenDetailed('valid-admin-jwt', adminOkVerifier);
+  assert.equal(validAdminRes.ok, true);
+  assert.equal(validAdminRes.user?.isAdmin, true);
+  assert.equal(validAdminRes.user?.emailVerified, true);
+  assert.equal(validAdminRes.user?.revocationChecked, true);
+
+  // 3. Expired token -> token_expired (401)
+  const expiredErr = Object.assign(new Error('Firebase ID token has expired. Get a fresh ID token.'), {
+    code: 'auth/id-token-expired',
+  });
+  const expiredRes = await securityMod.verifyFirebaseTokenDetailed('expired-jwt', {
+    async verifyIdToken() {
+      throw expiredErr;
+    },
+  });
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.reason, 'token_expired');
+  assert.equal(expiredRes.status, 401);
+  assert.equal(expiredRes.errorCode, 'AUTH_TOKEN_EXPIRED');
+
+  // 4. Revoked token -> token_revoked (401), NO cryptographic fallback even in compatibility mode
+  let revokedFallbackCalled = false;
+  const revokedErr = Object.assign(new Error('Firebase ID token has been revoked.'), {
+    code: 'auth/id-token-revoked',
+  });
+  const revokedRes = await securityMod.verifyFirebaseTokenDetailed('revoked-jwt', {
+    async verifyIdToken(_t: string, checkRevoked?: boolean) {
+      if (checkRevoked) throw revokedErr;
+      revokedFallbackCalled = true;
+      return { uid: 'admin', email: securityMod.ADMIN_EMAIL, email_verified: true };
+    },
+  });
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.reason, 'token_revoked');
+  assert.equal(revokedRes.status, 401);
+  assert.equal(revokedFallbackCalled, false);
+
+  // 5. Wrong Firebase Project ID / aud / iss mismatch -> audience_mismatch / issuer_mismatch (401)
+  const wrongAudRes = await securityMod.verifyFirebaseTokenDetailed('wrong-aud-jwt', {
+    async verifyIdToken() {
+      return {
+        uid: 'admin-uid-ok',
+        email: securityMod.ADMIN_EMAIL,
+        email_verified: true,
+        aud: 'another-firebase-project',
+        iss: 'https://securetoken.google.com/another-firebase-project',
+      };
+    },
+  });
+  assert.equal(wrongAudRes.ok, false);
+  assert.equal(wrongAudRes.reason, 'audience_mismatch');
+  assert.equal(wrongAudRes.status, 401);
+
+  const sdkAudErr = Object.assign(
+    new Error('Firebase ID token has incorrect "aud" (audience) claim.'),
+    { code: 'auth/argument-error' }
+  );
+  assert.equal(securityMod.classifyFirebaseAuthError(sdkAudErr), 'audience_mismatch');
+
+  // 6. Missing IAM permissions / Identity Toolkit API disabled on runtime container:
+  // (a) Compatibility mode (default): falls back ONLY to verifyIdToken(token, false) and preserves cryptographic check
+  const prevStrict = process.env.FIREBASE_REQUIRE_REVOCATION_CHECK;
+  try {
+    delete process.env.FIREBASE_REQUIRE_REVOCATION_CHECK;
+    securityMod.resetFirebaseCacheForTests();
+
+    const aiStudioIamErr = Object.assign(
+      new Error(
+        '//console.developers.google.com/apis/api/identitytoolkit.googleapis.com/overview?project=685839532557 then retry.'
+      ),
+      { code: 'auth/internal-error' }
+    );
+    const iamPermErr = Object.assign(new Error('7 PERMISSION_DENIED: Insufficient permission'), {
+      code: 'auth/insufficient-permission',
+    });
+
+    assert.equal(securityMod.classifyFirebaseAuthError(aiStudioIamErr), 'missing_iam_permissions');
+    assert.equal(securityMod.classifyFirebaseAuthError(iamPermErr), 'missing_iam_permissions');
+
+    const iamFallbackVerifier = {
+      async verifyIdToken(_t: string, checkRevoked?: boolean) {
+        if (checkRevoked) throw aiStudioIamErr;
+        return {
+          uid: 'admin-uid-fallback',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: true,
+          aud: projectInfo.projectId,
+          iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        };
+      },
+    };
+    const fallbackOk = await securityMod.verifyFirebaseTokenDetailed('valid-jwt-no-iam', iamFallbackVerifier);
+    assert.equal(fallbackOk.ok, true);
+    assert.equal(fallbackOk.user?.isAdmin, true);
+    assert.equal(fallbackOk.user?.revocationChecked, false);
+
+    // Even in fallback mode, an expired/invalid JWT when checkRevoked=false MUST still fail closed
+    const expiredFallbackRes = await securityMod.verifyFirebaseTokenDetailed('expired-no-iam', {
+      async verifyIdToken(_t: string, checkRevoked?: boolean) {
+        if (checkRevoked) throw aiStudioIamErr;
+        throw expiredErr;
+      },
+    });
+    assert.equal(expiredFallbackRes.ok, false);
+    assert.equal(expiredFallbackRes.reason, 'token_expired');
+
+    // (b) Strict mode: missing IAM returns 503 missing_iam_permissions, NOT 401 "Сесія недійсна"
+    process.env.FIREBASE_REQUIRE_REVOCATION_CHECK = 'true';
+    const strictIamRes = await securityMod.verifyFirebaseTokenDetailed('valid-jwt-no-iam', iamFallbackVerifier);
+    assert.equal(strictIamRes.ok, false);
+    assert.equal(strictIamRes.reason, 'missing_iam_permissions');
+    assert.equal(strictIamRes.status, 503);
+    assert.equal(strictIamRes.errorCode, 'AUTH_REVOCATION_IAM_UNAVAILABLE');
+  } finally {
+    if (prevStrict === undefined) delete process.env.FIREBASE_REQUIRE_REVOCATION_CHECK;
+    else process.env.FIREBASE_REQUIRE_REVOCATION_CHECK = prevStrict;
+    securityMod.resetFirebaseCacheForTests();
+  }
+});
+
+test('Authorized Lead Finder, Integrations, unverified email, non-admin, and IAM-fallback HTTP endpoints behave accurately', async () => {
+  const projectInfo = securityMod.getFirebaseProjectInfo();
+  const aiStudioIamErr = Object.assign(
+    new Error(
+      'Identity Toolkit API has not been used in project 685839532557 before or it is disabled: identitytoolkit.googleapis.com'
+    ),
+    { code: 'auth/internal-error' }
+  );
+
+  const mockVerifier = {
+    async verifyIdToken(token: string, checkRevoked?: boolean) {
+      if (token === 'admin-valid-iam-fallback') {
+        if (checkRevoked) throw aiStudioIamErr;
+        return {
+          uid: 'admin-uid-live',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: true,
+          aud: projectInfo.projectId,
+          iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        };
+      }
+      if (token === 'admin-unverified-email') {
+        return {
+          uid: 'admin-unverified',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: false,
+          aud: projectInfo.projectId,
+        };
+      }
+      if (token === 'non-admin-verified') {
+        return {
+          uid: 'guest-uid',
+          email: 'stranger@example.com',
+          email_verified: true,
+          aud: projectInfo.projectId,
+        };
+      }
+      if (token === 'expired-token') {
+        throw Object.assign(new Error('Firebase ID token has expired.'), {
+          code: 'auth/id-token-expired',
+        });
+      }
+      if (token === 'revoked-token') {
+        throw Object.assign(new Error('Firebase ID token has been revoked.'), {
+          code: 'auth/id-token-revoked',
+        });
+      }
+      throw Object.assign(new Error('Invalid signature'), {
+        code: 'auth/argument-error',
+      });
+    },
+  };
+
+  const prevStrict = process.env.FIREBASE_REQUIRE_REVOCATION_CHECK;
+  delete process.env.FIREBASE_REQUIRE_REVOCATION_CHECK;
+
+  const authedApp = await serverMod.createNexoraApp({
+    withVite: false,
+    firebaseVerifier: mockVerifier,
+  });
+  let testServer: http.Server | null = null;
+  try {
+    const testBaseUrl = await new Promise<string>((resolve) => {
+      testServer = authedApp.listen(0, '127.0.0.1', () => {
+        const addr = testServer!.address() as AddressInfo;
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    // 7. Unverified email -> 403 AUTH_EMAIL_UNVERIFIED
+    const unverifiedRes = await fetch(`${testBaseUrl}/api/bot-hunter`, {
+      headers: { Authorization: 'Bearer admin-unverified-email' },
+    });
+    assert.equal(unverifiedRes.status, 403);
+    const unverifiedJson = (await unverifiedRes.json()) as { code?: string };
+    assert.equal(unverifiedJson.code, 'AUTH_EMAIL_UNVERIFIED');
+
+    // 8. Non-admin verified user -> 403 AUTH_FORBIDDEN_ADMIN
+    const nonAdminRes = await fetch(`${testBaseUrl}/api/integrations/status`, {
+      headers: { Authorization: 'Bearer non-admin-verified' },
+    });
+    assert.equal(nonAdminRes.status, 403);
+    const nonAdminJson = (await nonAdminRes.json()) as { code?: string };
+    assert.equal(nonAdminJson.code, 'AUTH_FORBIDDEN_ADMIN');
+
+    // 11. Authorized admin access to Lead Finder endpoints succeeds even under AI Studio checkRevoked IAM error
+    const hunterRes = await fetch(`${testBaseUrl}/api/bot-hunter`, {
+      headers: { Authorization: 'Bearer admin-valid-iam-fallback' },
+    });
+    assert.equal(hunterRes.status, 200);
+    const hunterJson = (await hunterRes.json()) as { config?: unknown; results?: unknown[] };
+    assert.ok(hunterJson.config);
+    assert.ok(Array.isArray(hunterJson.results));
+
+    const statusRes = await fetch(`${testBaseUrl}/api/integrations/status`, {
+      headers: { Authorization: 'Bearer admin-valid-iam-fallback' },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { gemini?: unknown; telegram?: unknown };
+    assert.ok(statusJson.gemini);
+    assert.ok(statusJson.telegram);
+
+    const metaOauthRes = await fetch(`${testBaseUrl}/api/integrations/meta/oauth-url`, {
+      headers: { Authorization: 'Bearer admin-valid-iam-fallback' },
+    });
+    assert.equal(metaOauthRes.status, 200);
+    const metaOauthJson = (await metaOauthRes.json()) as { url?: string };
+    assert.ok(metaOauthJson.url?.startsWith('https://nexora.example.com/auth/meta/start?ticket='));
+
+    // Revoked & expired tokens remain strictly rejected with 401
+    const revHttp = await fetch(`${testBaseUrl}/api/bot-hunter`, {
+      headers: { Authorization: 'Bearer revoked-token' },
+    });
+    assert.equal(revHttp.status, 401);
+
+    const expHttp = await fetch(`${testBaseUrl}/api/bot-hunter`, {
+      headers: { Authorization: 'Bearer expired-token' },
+    });
+    assert.equal(expHttp.status, 401);
+  } finally {
+    if (testServer) {
+      await new Promise<void>((resolve) => testServer!.close(() => resolve()));
+    }
+    if (prevStrict === undefined) delete process.env.FIREBASE_REQUIRE_REVOCATION_CHECK;
+    else process.env.FIREBASE_REQUIRE_REVOCATION_CHECK = prevStrict;
+  }
+});
+
+test('Client apiRequest refreshes Firebase ID token once on 401, avoids retry loops, and preserves session on 403/503', async () => {
+  const apiMod = await import('../src/lib/api.ts');
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 9 & 10. 401 -> force refresh once -> retry succeeds
+    let fetchCalls = 0;
+    let refreshCalls = 0;
+    let unauthorizedCalled = 0;
+    let currentToken = 'stale-token-1';
+
+    apiMod.setTokenProvider(async (forceRefresh = false) => {
+      if (forceRefresh) {
+        refreshCalls++;
+        currentToken = 'fresh-token-2';
+      }
+      return currentToken;
+    });
+    apiMod.setUnauthorizedHandler(() => {
+      unauthorizedCalled++;
+    });
+
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      fetchCalls++;
+      const authHeader = (init?.headers as Record<string, string>)?.['Authorization'];
+      if (authHeader === 'Bearer stale-token-1') {
+        return new Response(JSON.stringify({ error: 'Token expired', code: 'AUTH_TOKEN_EXPIRED' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (authHeader === 'Bearer fresh-token-2') {
+        return new Response(JSON.stringify({ ok: true, results: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 401 });
+    }) as typeof fetch;
+
+    const okResult = await apiMod.apiRequest<{ ok: boolean }>('/api/bot-hunter', {
+      token: 'stale-token-1',
+    });
+    assert.equal(okResult.ok, true);
+    assert.equal(fetchCalls, 2);
+    assert.equal(refreshCalls, 1);
+    assert.equal(unauthorizedCalled, 0);
+
+    // Persistent 401 triggers at most ONE retry (total 2 fetches) and calls unauthorizedHandler once
+    fetchCalls = 0;
+    refreshCalls = 0;
+    unauthorizedCalled = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ error: 'Token revoked', code: 'AUTH_TOKEN_REVOKED' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      apiMod.apiRequest('/api/bot-hunter', { token: 'stale-token-1' }),
+      (err: unknown) =>
+        err instanceof apiMod.ApiRequestError &&
+        err.status === 401 &&
+        err.code === 'AUTH_TOKEN_REVOKED'
+    );
+    assert.equal(fetchCalls, 2);
+    assert.equal(refreshCalls, 1);
+    assert.equal(unauthorizedCalled, 1);
+
+    // 403 / 503 does NOT trigger unauthorizedHandler or unnecessary token refresh retry
+    fetchCalls = 0;
+    refreshCalls = 0;
+    unauthorizedCalled = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response(
+        JSON.stringify({ error: 'IAM unavailable', code: 'AUTH_REVOCATION_IAM_UNAVAILABLE' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    await assert.rejects(
+      apiMod.apiRequest('/api/bot-hunter', { token: 'fresh-token-2' }),
+      (err: unknown) => err instanceof apiMod.ApiRequestError && err.status === 503
+    );
+    assert.equal(fetchCalls, 1);
+    assert.equal(refreshCalls, 0);
+    assert.equal(unauthorizedCalled, 0);
+  } finally {
+    apiMod.setTokenProvider(null);
+    apiMod.setUnauthorizedHandler(null);
+    globalThis.fetch = originalFetch;
+  }
 });

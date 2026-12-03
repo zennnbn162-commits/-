@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Bot,
   Check,
@@ -277,12 +277,15 @@ export function LeadFinderView({
     }
   }, []);
 
+  const hasSyncedFormRef = useRef(false);
+
   const fetchBotStatus = useCallback(
     async (syncForm = true) => {
       setBotLoading(true);
       try {
         const res = await apiRequest<BotHunterStatusResponse>('/api/bot-hunter', { token });
         applyBotStatus(res, syncForm);
+        setError(null);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
         if (msg) setError(msg);
@@ -294,8 +297,10 @@ export function LeadFinderView({
   );
 
   useEffect(() => {
+    const shouldSyncForm = !hasSyncedFormRef.current;
+    hasSyncedFormRef.current = true;
     refreshExistingLeads();
-    fetchBotStatus(true);
+    fetchBotStatus(shouldSyncForm);
     apiRequest<{ gemini?: { connected?: boolean } }>('/api/integrations/status', { token })
       .then((res) => {
         if (typeof res?.gemini?.connected === 'boolean') {

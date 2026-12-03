@@ -31,30 +31,71 @@ export function resetMasterKeyCacheForTests(): void {
   cachedMasterKeySource = '';
 }
 
-function getFirebaseProjectId(): string {
-  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+export function resetFirebaseCacheForTests(): void {
+  cachedFirebaseProjectId = null;
+  loggedStarterTierIamFallback = false;
+}
+
+export interface FirebaseProjectInfo {
+  projectId: string;
+  source: 'firebase-applet-config.json' | 'env' | 'missing';
+  placeholderDetected: boolean;
+}
+
+export function getFirebaseProjectInfo(): FirebaseProjectInfo {
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    const raw = fs.readFileSync(cfgPath, 'utf8');
-    const parsed = JSON.parse(raw) as { projectId?: string };
-    if (parsed.projectId) {
-      cachedFirebaseProjectId = parsed.projectId;
-      return cachedFirebaseProjectId;
+    if (fs.existsSync(cfgPath)) {
+      const raw = fs.readFileSync(cfgPath, 'utf8');
+      const parsed = JSON.parse(raw) as { projectId?: string };
+      const pid = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+      if (pid === 'remixed-project-id') {
+        return { projectId: '', source: 'missing', placeholderDetected: true };
+      }
+      if (pid) {
+        cachedFirebaseProjectId = pid;
+        return { projectId: pid, source: 'firebase-applet-config.json', placeholderDetected: false };
+      }
     }
   } catch {
-    // Fallback to environment variable if config file is missing
+    // Fallback to environment variable if config file cannot be parsed
   }
-  const envProjectId = process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || '';
-  cachedFirebaseProjectId = envProjectId;
-  return envProjectId;
+
+  const envProjectId = (
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.FIREBASE_PROJECT_ID ||
+    ''
+  ).trim();
+  if (envProjectId && envProjectId !== 'remixed-project-id') {
+    cachedFirebaseProjectId = envProjectId;
+    return { projectId: envProjectId, source: 'env', placeholderDetected: false };
+  }
+
+  return {
+    projectId: '',
+    source: 'missing',
+    placeholderDetected: envProjectId === 'remixed-project-id',
+  };
+}
+
+function getFirebaseProjectId(): string {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  return getFirebaseProjectInfo().projectId;
 }
 
 function getFirebaseAdminApp(): App {
   if (getApps().length > 0) {
     return getApp();
   }
-  const projectId = getFirebaseProjectId();
-  return initializeApp(projectId ? { projectId } : undefined);
+  const projectInfo = getFirebaseProjectInfo();
+  if (!projectInfo.projectId) {
+    throw new Error(
+      projectInfo.placeholderDetected
+        ? 'Firebase projectId у firebase-applet-config.json не налаштовано (placeholder remixed-project-id).'
+        : 'Не вдалося визначити Firebase Project ID для Firebase Admin SDK.'
+    );
+  }
+  return initializeApp({ projectId: projectInfo.projectId });
 }
 
 export interface VerifiedAdminResult {
@@ -65,65 +106,325 @@ export interface VerifiedAdminResult {
   revocationChecked: boolean;
 }
 
-function isRevocationIamPermissionError(err: unknown): boolean {
-  const code = String((err as { code?: unknown })?.code || '').toLowerCase();
-  const message = String((err as { message?: unknown })?.message || '').toLowerCase();
-  if (code === 'auth/id-token-revoked' || code === 'auth/user-disabled') {
-    return false;
-  }
-  return (
-    code === 'auth/insufficient-permission' ||
-    message.includes('permission_denied') ||
-    message.includes('caller does not have required permission') ||
-    message.includes('7 permission_denied') ||
-    message.includes('insufficient permission')
-  );
+export interface DecodedFirebaseTokenLike {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+  aud?: string;
+  iss?: string;
 }
 
-export async function verifyFirebaseToken(idToken: string): Promise<VerifiedAdminResult | null> {
-  if (!idToken || typeof idToken !== 'string') return null;
+export interface FirebaseTokenVerifierLike {
+  verifyIdToken(idToken: string, checkRevoked?: boolean): Promise<DecodedFirebaseTokenLike>;
+}
+
+export type FirebaseAuthErrorReason =
+  | 'missing_token'
+  | 'token_expired'
+  | 'token_revoked'
+  | 'user_disabled'
+  | 'invalid_signature'
+  | 'audience_mismatch'
+  | 'issuer_mismatch'
+  | 'missing_iam_permissions'
+  | 'admin_init_error'
+  | 'network_error'
+  | 'invalid_token';
+
+export interface VerifyFirebaseTokenOutcome {
+  ok: boolean;
+  user?: VerifiedAdminResult;
+  reason?: FirebaseAuthErrorReason;
+  status?: number;
+  errorCode?: string;
+  message?: string;
+  diagnosticSummary?: string;
+}
+
+export function classifyFirebaseAuthError(err: unknown): FirebaseAuthErrorReason {
+  const code = String((err as { code?: unknown })?.code || '').toLowerCase();
+  const message = String((err as { message?: unknown })?.message || '').toLowerCase();
+
+  if (code === 'auth/id-token-revoked' || message.includes('has been revoked')) {
+    return 'token_revoked';
+  }
+  if (code === 'auth/user-disabled' || message.includes('user record is disabled')) {
+    return 'user_disabled';
+  }
+  if (code === 'auth/id-token-expired' || message.includes('id token has expired') || message.includes('has expired')) {
+    return 'token_expired';
+  }
+  if (message.includes('invalid signature') || message.includes('signature verification')) {
+    return 'invalid_signature';
+  }
+  if (
+    message.includes('"aud" (audience)') ||
+    message.includes('incorrect "aud"') ||
+    message.includes('audience claim')
+  ) {
+    return 'audience_mismatch';
+  }
+  if (
+    message.includes('"iss" (issuer)') ||
+    message.includes('incorrect "iss"') ||
+    message.includes('issuer claim')
+  ) {
+    return 'issuer_mismatch';
+  }
+
+  // Note: inside AI Studio / Cloud Run preview containers without owner Identity Toolkit IAM,
+  // firebase-admin verifyIdToken(token, true) calls getAccountInfoByUid and fails with
+  // code: 'auth/internal-error' referencing identitytoolkit.googleapis.com.
+  const isIdentityToolkitIamFailure =
+    code === 'auth/insufficient-permission' ||
+    message.includes('permission_denied') ||
+    message.includes('caller does not have permission') ||
+    message.includes('caller does not have required permission') ||
+    message.includes('insufficient permission') ||
+    message.includes('roles/firebaseauth.viewer') ||
+    message.includes('identitytoolkit.googleapis.com') ||
+    message.includes('identity toolkit api has not been used') ||
+    (code === 'auth/internal-error' &&
+      (message.includes('service_disabled') ||
+        message.includes('has not been used in project') ||
+        message.includes('permission') ||
+        message.includes('apis/api/identitytoolkit') ||
+        message.includes('403')));
+
+  if (isIdentityToolkitIamFailure) {
+    return 'missing_iam_permissions';
+  }
+
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'app/invalid-credential' ||
+    code === 'app/no-app' ||
+    message.includes('project-not-found') ||
+    message.includes('failed to determine project id') ||
+    message.includes('must initialize app') ||
+    message.includes('could not load the default credentials') ||
+    message.includes('remixed-project-id')
+  ) {
+    return 'admin_init_error';
+  }
+
+  if (
+    code === 'auth/network-request-failed' ||
+    message.includes('econnreset') ||
+    message.includes('etimedout') ||
+    message.includes('enotfound') ||
+    message.includes('eai_again') ||
+    message.includes('econnrefused') ||
+    message.includes('fetch failed') ||
+    message.includes('network timeout') ||
+    message.includes('socket hang up')
+  ) {
+    return 'network_error';
+  }
+
+  return 'invalid_token';
+}
+
+function mapAuthFailureResponse(reason: FirebaseAuthErrorReason): {
+  status: number;
+  errorCode: string;
+  message: string;
+} {
+  switch (reason) {
+    case 'missing_token':
+      return {
+        status: 401,
+        errorCode: 'AUTH_MISSING_TOKEN',
+        message: 'Необхідна авторизація в NEXORA OS.',
+      };
+    case 'token_expired':
+      return {
+        status: 401,
+        errorCode: 'AUTH_TOKEN_EXPIRED',
+        message: 'Термін дії сесії Google минув. Виконується оновлення або увійдіть повторно.',
+      };
+    case 'token_revoked':
+      return {
+        status: 401,
+        errorCode: 'AUTH_TOKEN_REVOKED',
+        message: 'Сесію Google було відкликано. Увійдіть через Google повторно.',
+      };
+    case 'user_disabled':
+      return {
+        status: 403,
+        errorCode: 'AUTH_USER_DISABLED',
+        message: 'Обліковий запис Google вимкнено.',
+      };
+    case 'audience_mismatch':
+    case 'issuer_mismatch':
+      return {
+        status: 401,
+        errorCode: 'AUTH_PROJECT_MISMATCH',
+        message: 'Токен авторизації належить іншому Firebase-проєкту. Оновіть сторінку та увійдіть знову.',
+      };
+    case 'missing_iam_permissions':
+      return {
+        status: 503,
+        errorCode: 'AUTH_REVOCATION_IAM_UNAVAILABLE',
+        message:
+          'Сервер не має IAM-доступу (roles/firebaseauth.viewer або Identity Toolkit API) для перевірки відкликання токенів.',
+      };
+    case 'network_error':
+      return {
+        status: 503,
+        errorCode: 'AUTH_VERIFICATION_NETWORK_ERROR',
+        message: 'Тимчасова мережева помилка перевірки сесії Google. Спробуйте ще раз.',
+      };
+    case 'admin_init_error':
+      return {
+        status: 500,
+        errorCode: 'AUTH_ADMIN_INIT_ERROR',
+        message: 'Помилка конфігурації Firebase Admin SDK на сервері.',
+      };
+    case 'invalid_signature':
+    case 'invalid_token':
+    default:
+      return {
+        status: 401,
+        errorCode: 'AUTH_INVALID_TOKEN',
+        message: 'Сесія недійсна або завершена. Увійдіть через Google повторно.',
+      };
+  }
+}
+
+export async function verifyFirebaseTokenDetailed(
+  idToken: string,
+  verifier?: FirebaseTokenVerifierLike
+): Promise<VerifyFirebaseTokenOutcome> {
+  if (!idToken || typeof idToken !== 'string' || !idToken.trim()) {
+    const mapped = mapAuthFailureResponse('missing_token');
+    return { ok: false, reason: 'missing_token', ...mapped };
+  }
+
+  const cleanToken = idToken.trim();
   const checkRevoked = process.env.FIREBASE_CHECK_REVOKED !== 'false';
   const requireRevocationStrict = process.env.FIREBASE_REQUIRE_REVOCATION_CHECK === 'true';
+  const projectInfo = getFirebaseProjectInfo();
+
+  if (!verifier && !projectInfo.projectId) {
+    const mapped = mapAuthFailureResponse('admin_init_error');
+    safeLogError('auth/init', 'Missing valid Firebase projectId in firebase-applet-config.json or environment.');
+    return {
+      ok: false,
+      reason: 'admin_init_error',
+      ...mapped,
+      diagnosticSummary: 'missing_project_id',
+    };
+  }
+
+  let activeVerifier: FirebaseTokenVerifierLike;
+  try {
+    activeVerifier = verifier || getAuth(getFirebaseAdminApp());
+  } catch (err) {
+    const reason = classifyFirebaseAuthError(err);
+    const resolvedReason: FirebaseAuthErrorReason =
+      reason === 'invalid_token' ? 'admin_init_error' : reason;
+    const mapped = mapAuthFailureResponse(resolvedReason);
+    safeLogError('auth/init', `[reason=${resolvedReason}] ${err instanceof Error ? err.message : String(err)}`);
+    return {
+      ok: false,
+      reason: resolvedReason,
+      ...mapped,
+      diagnosticSummary: resolvedReason,
+    };
+  }
 
   try {
-    const adminAuth = getAuth(getFirebaseAdminApp());
-    let decoded;
+    let decoded: DecodedFirebaseTokenLike;
     let revocationChecked = false;
 
     if (checkRevoked) {
       try {
-        decoded = await adminAuth.verifyIdToken(idToken, true);
+        decoded = await activeVerifier.verifyIdToken(cleanToken, true);
         revocationChecked = true;
       } catch (err) {
-        if (!requireRevocationStrict && isRevocationIamPermissionError(err)) {
+        const firstReason = classifyFirebaseAuthError(err);
+        if (firstReason === 'missing_iam_permissions' && !requireRevocationStrict) {
           if (!loggedStarterTierIamFallback) {
             loggedStarterTierIamFallback = true;
             console.warn(
-              '[security] Firebase checkRevoked IAM permission unavailable on this project tier; falling back to cryptographic JWT verification.'
+              '[security] Firebase checkRevoked IAM / Identity Toolkit API unavailable on this runtime; falling back to cryptographic JWT verification.'
             );
           }
-          decoded = await adminAuth.verifyIdToken(idToken, false);
+          decoded = await activeVerifier.verifyIdToken(cleanToken, false);
         } else {
           throw err;
         }
       }
     } else {
-      decoded = await adminAuth.verifyIdToken(idToken, false);
+      decoded = await activeVerifier.verifyIdToken(cleanToken, false);
+    }
+
+    if (projectInfo.projectId && decoded.aud && decoded.aud !== projectInfo.projectId) {
+      const mapped = mapAuthFailureResponse('audience_mismatch');
+      safeLogError(
+        'auth/verify',
+        `[reason=audience_mismatch] Token aud=${decoded.aud} does not match projectId=${projectInfo.projectId}`
+      );
+      return {
+        ok: false,
+        reason: 'audience_mismatch',
+        ...mapped,
+        diagnosticSummary: 'audience_mismatch',
+      };
+    }
+
+    const expectedIssuer = projectInfo.projectId
+      ? `https://securetoken.google.com/${projectInfo.projectId}`
+      : '';
+    if (expectedIssuer && decoded.iss && decoded.iss !== expectedIssuer) {
+      const mapped = mapAuthFailureResponse('issuer_mismatch');
+      safeLogError('auth/verify', `[reason=issuer_mismatch] Unexpected token issuer.`);
+      return {
+        ok: false,
+        reason: 'issuer_mismatch',
+        ...mapped,
+        diagnosticSummary: 'issuer_mismatch',
+      };
     }
 
     const email = (decoded.email || '').toLowerCase();
     const emailVerified = decoded.email_verified === true;
     const isAdmin = email === ADMIN_EMAIL && emailVerified;
+
     return {
-      uid: decoded.uid,
-      email,
-      emailVerified,
-      isAdmin,
-      revocationChecked,
+      ok: true,
+      user: {
+        uid: decoded.uid,
+        email,
+        emailVerified,
+        isAdmin,
+        revocationChecked,
+      },
     };
-  } catch {
-    return null;
+  } catch (err) {
+    const reason = classifyFirebaseAuthError(err);
+    const mapped = mapAuthFailureResponse(reason);
+    const code = String((err as { code?: unknown })?.code || 'unknown');
+    safeLogError(
+      'auth/verify',
+      `[reason=${reason} code=${code}] ${err instanceof Error ? err.message : String(err)}`
+    );
+    return {
+      ok: false,
+      reason,
+      ...mapped,
+      diagnosticSummary: `${reason}:${code}`,
+    };
   }
+}
+
+export async function verifyFirebaseToken(
+  idToken: string,
+  verifier?: FirebaseTokenVerifierLike
+): Promise<VerifiedAdminResult | null> {
+  const outcome = await verifyFirebaseTokenDetailed(idToken, verifier);
+  return outcome.ok && outcome.user ? outcome.user : null;
 }
 
 export async function verifyOptionalAppCheck(req: Request): Promise<{
@@ -159,33 +460,62 @@ export async function verifyOptionalAppCheck(req: Request): Promise<{
   }
 }
 
+export function createRequireAuthMiddleware(verifier?: FirebaseTokenVerifierLike) {
+  return async function requireAuthMiddleware(
+    req: Request,
+    res: ExpressResponse,
+    next: NextFunction
+  ): Promise<void> {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) {
+      res.status(401).json({
+        error: 'Необхідна авторизація в NEXORA OS.',
+        code: 'AUTH_MISSING_TOKEN',
+      });
+      return;
+    }
+
+    const token = header.slice(7).trim();
+    const outcome = await verifyFirebaseTokenDetailed(token, verifier);
+    if (!outcome.ok || !outcome.user) {
+      res.status(outcome.status || 401).json({
+        error: outcome.message || 'Сесія недійсна або завершена. Увійдіть через Google повторно.',
+        code: outcome.errorCode || 'AUTH_INVALID_TOKEN',
+        reason: outcome.reason || 'invalid_token',
+      });
+      return;
+    }
+
+    if (!outcome.user.emailVerified) {
+      res.status(403).json({
+        error: 'Email вашого Google-акаунта не підтверджено (email_verified=false).',
+        code: 'AUTH_EMAIL_UNVERIFIED',
+      });
+      return;
+    }
+
+    if (!outcome.user.isAdmin) {
+      res.status(403).json({
+        error: `Доступ до NEXORA OS дозволено лише для адміністратора (${ADMIN_EMAIL}).`,
+        code: 'AUTH_FORBIDDEN_ADMIN',
+      });
+      return;
+    }
+
+    req.adminUser = {
+      uid: outcome.user.uid,
+      email: outcome.user.email,
+    };
+    next();
+  };
+}
+
 export async function requireAuth(
   req: Request,
   res: ExpressResponse,
   next: NextFunction
 ): Promise<void> {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Необхідна авторизація в NEXORA OS.' });
-    return;
-  }
-  const token = header.slice(7).trim();
-  const verified = await verifyFirebaseToken(token);
-  if (!verified) {
-    res.status(401).json({ error: 'Сесія недійсна або завершена. Увійдіть через Google повторно.' });
-    return;
-  }
-  if (!verified.isAdmin) {
-    res.status(403).json({
-      error: `Доступ до NEXORA OS дозволено лише для адміністратора (${ADMIN_EMAIL}).`,
-    });
-    return;
-  }
-  req.adminUser = {
-    uid: verified.uid,
-    email: verified.email,
-  };
-  next();
+  return createRequireAuthMiddleware()(req, res, next);
 }
 
 function isWeakPlaceholderSecret(raw: string): boolean {

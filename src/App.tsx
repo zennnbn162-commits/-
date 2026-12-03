@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { useEffect, useRef, useState } from 'react';
+import { onIdTokenChanged, signOut, type User } from 'firebase/auth';
 import { AuthGate } from './components/AuthGate';
 import { PublicStudio } from './components/PublicStudio';
 import { WorkspaceShell } from './components/WorkspaceShell';
@@ -20,6 +20,8 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const bootstrappedUidRef = useRef<string | null>(null);
 
   const isAdmin =
     Boolean(user?.email && user.email.toLowerCase() === ADMIN_EMAIL && user.emailVerified);
@@ -28,35 +30,53 @@ export default function App() {
     setTokenProvider(async (forceRefresh = false) => {
       const current = auth.currentUser;
       if (!current) return null;
-      return current.getIdToken(forceRefresh);
+      const freshToken = await current.getIdToken(forceRefresh);
+      if (freshToken) {
+        setToken(freshToken);
+      }
+      return freshToken;
     });
 
-    setUnauthorizedHandler(() => {
+    setUnauthorizedHandler((reason?: string) => {
+      setSessionNotice(
+        reason || 'Сесія недійсна або завершена. Увійдіть через Google повторно.'
+      );
+      setToken(null);
       setViewMode('workspace');
     });
 
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+    const unsubscribe = onIdTokenChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (
         nextUser &&
         nextUser.email?.toLowerCase() === ADMIN_EMAIL &&
         nextUser.emailVerified
       ) {
+        const needsBootstrap = bootstrappedUidRef.current !== nextUser.uid;
         try {
-          setBootstrapping(true);
-          setBootstrapError(null);
+          if (needsBootstrap) {
+            setBootstrapping(true);
+            setBootstrapError(null);
+          }
           const idToken = await nextUser.getIdToken();
           setToken(idToken);
-          await ensureInitialDataBootstrapped();
+          setSessionNotice(null);
+          if (needsBootstrap) {
+            await ensureInitialDataBootstrapped();
+            bootstrappedUidRef.current = nextUser.uid;
+          }
         } catch (err) {
           setBootstrapError(
             err instanceof Error ? err.message : 'Не вдалося ініціалізувати базу Firestore.'
           );
         } finally {
-          setBootstrapping(false);
+          if (needsBootstrap) {
+            setBootstrapping(false);
+          }
           setAuthReady(true);
         }
       } else {
+        bootstrappedUidRef.current = null;
         setToken(null);
         setAuthReady(true);
       }
@@ -84,7 +104,9 @@ export default function App() {
 
   async function handleLogout() {
     await signOut(auth);
+    bootstrappedUidRef.current = null;
     setToken(null);
+    setSessionNotice(null);
     setViewMode('public');
   }
 
@@ -141,7 +163,9 @@ export default function App() {
     return (
       <AuthGate
         currentEmail={user?.email}
+        emailVerified={Boolean(user?.emailVerified)}
         isWrongAccount={Boolean(user && !isAdmin)}
+        sessionNotice={sessionNotice}
         onBackToSite={() => setViewMode('public')}
       />
     );

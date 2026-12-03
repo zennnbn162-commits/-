@@ -1,7 +1,19 @@
-let unauthorizedHandler: (() => void) | null = null;
+export class ApiRequestError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let unauthorizedHandler: ((reason?: string) => void) | null = null;
 let tokenProvider: ((forceRefresh?: boolean) => Promise<string | null>) | null = null;
 
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
+export function setUnauthorizedHandler(handler: ((reason?: string) => void) | null): void {
   unauthorizedHandler = handler;
 }
 
@@ -19,13 +31,35 @@ export async function apiRequest<T>(
     token?: string | null;
   } = {}
 ): Promise<T> {
-  async function execute(forceRefresh: boolean): Promise<{ res: Response; usedToken: string | null }> {
-    let activeToken: string | null = options.token ?? null;
-    if (options.token && tokenProvider) {
-      const fresh = await tokenProvider(forceRefresh);
-      if (fresh) activeToken = fresh;
-    }
+  const isProtectedRequest = Boolean(options.token);
 
+  async function resolveToken(forceRefresh: boolean): Promise<{
+    token: string | null;
+    refreshFailed?: boolean;
+    sessionMissing?: boolean;
+  }> {
+    let activeToken: string | null = options.token ?? null;
+    if (!isProtectedRequest || !tokenProvider) {
+      return { token: activeToken };
+    }
+    try {
+      const fresh = await tokenProvider(forceRefresh);
+      if (fresh) {
+        return { token: fresh };
+      }
+      return {
+        token: forceRefresh ? null : activeToken,
+        sessionMissing: forceRefresh,
+      };
+    } catch {
+      return {
+        token: forceRefresh ? null : activeToken,
+        refreshFailed: forceRefresh,
+      };
+    }
+  }
+
+  async function sendWithToken(activeToken: string | null): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -33,20 +67,35 @@ export async function apiRequest<T>(
       headers['Authorization'] = `Bearer ${activeToken}`;
     }
 
-    const res = await fetch(path, {
+    return fetch(path, {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
-    return { res, usedToken: activeToken };
   }
 
-  let { res, usedToken } = await execute(false);
+  const initial = await resolveToken(false);
+  let usedToken = initial.token;
+  let res = await sendWithToken(usedToken);
+  let retried = false;
 
-  if (res.status === 401 && options.token && tokenProvider) {
-    const retried = await execute(true);
-    res = retried.res;
-    usedToken = retried.usedToken;
+  if (res.status === 401 && isProtectedRequest && tokenProvider && !retried) {
+    retried = true;
+    const refreshed = await resolveToken(true);
+    if (refreshed.refreshFailed) {
+      throw new ApiRequestError(
+        'Мережева помилка при оновленні токена Google. Перевірте з’єднання та повторіть запит.',
+        503,
+        'CLIENT_TOKEN_REFRESH_NETWORK_ERROR'
+      );
+    }
+    if (refreshed.sessionMissing || !refreshed.token) {
+      const msg = 'Сесію Google завершено. Увійдіть повторно.';
+      unauthorizedHandler?.(msg);
+      throw new ApiRequestError(msg, 401, 'AUTH_SESSION_ENDED');
+    }
+    usedToken = refreshed.token;
+    res = await sendWithToken(usedToken);
   }
 
   let data: unknown = {};
@@ -57,14 +106,31 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    const errObj = data as { error?: string; code?: string };
     if (res.status === 401 && usedToken && unauthorizedHandler) {
-      unauthorizedHandler();
+      unauthorizedHandler(
+        errObj?.error || 'Сесія недійсна або завершена. Увійдіть через Google повторно.'
+      );
     }
-    const errObj = data as { error?: string };
     if (res.status === 403 && !errObj?.error) {
-      throw new Error('Доступ заборонено (403). Перевірте права адміністратора NEXORA OS.');
+      throw new ApiRequestError(
+        'Доступ заборонено (403). Перевірте права адміністратора NEXORA OS.',
+        403,
+        errObj?.code
+      );
     }
-    throw new Error(errObj?.error || `Помилка запиту (${res.status})`);
+    if (res.status === 503 && !errObj?.error) {
+      throw new ApiRequestError(
+        'Сервіс перевірки доступу тимчасово недоступний (503). Спробуйте пізніше.',
+        503,
+        errObj?.code
+      );
+    }
+    throw new ApiRequestError(
+      errObj?.error || `Помилка запиту (${res.status})`,
+      res.status,
+      errObj?.code
+    );
   }
 
   return data as T;

@@ -11,13 +11,14 @@ import {
   setSetting,
 } from './server/db.ts';
 import {
+  createRequireAuthMiddleware,
   encryptSecret,
   normalizeClientIp,
   parseCookies,
   redactSecrets,
-  requireAuth,
   safeLogError,
   verifyOptionalAppCheck,
+  type FirebaseTokenVerifierLike,
 } from './server/security.ts';
 import {
   generateContentPack,
@@ -148,9 +149,12 @@ function renderOAuthCallbackHtml(
 </html>`;
 }
 
-export async function createNexoraApp(options: { withVite?: boolean } = {}) {
+export async function createNexoraApp(
+  options: { withVite?: boolean; firebaseVerifier?: FirebaseTokenVerifierLike } = {}
+) {
   const app = express();
   const isProd = process.env.NODE_ENV === 'production';
+  const authMiddleware = createRequireAuthMiddleware(options.firebaseVerifier);
 
   const rawTrustHops = process.env.TRUST_PROXY_HOPS?.trim();
   const trustHops = rawTrustHops
@@ -360,13 +364,13 @@ export async function createNexoraApp(options: { withVite?: boolean } = {}) {
   });
 
   // --- Protected Server-Side AI & Telegram Proxy Routes ---
-  app.use('/api/prospects', requireAuth);
-  app.use('/api/ai', requireAuth);
-  app.use('/api/botcraft', requireAuth);
-  app.use('/api/content', requireAuth);
-  app.use('/api/integrations', requireAuth);
-  app.use('/api/billboard', requireAuth);
-  app.use('/api/bot-hunter', requireAuth);
+  app.use('/api/prospects', authMiddleware);
+  app.use('/api/ai', authMiddleware);
+  app.use('/api/botcraft', authMiddleware);
+  app.use('/api/content', authMiddleware);
+  app.use('/api/integrations', authMiddleware);
+  app.use('/api/billboard', authMiddleware);
+  app.use('/api/bot-hunter', authMiddleware);
 
   // Lead Finder (Gemini + Google Search Grounding + OpenStreetMap + Demand Radar)
   app.post('/api/prospects/search', async (req, res) => {

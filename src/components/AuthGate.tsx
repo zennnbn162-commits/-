@@ -5,13 +5,17 @@ import { ADMIN_EMAIL, auth, googleProvider } from '../firebase';
 
 interface AuthGateProps {
   currentEmail?: string | null;
+  emailVerified?: boolean;
   isWrongAccount?: boolean;
+  sessionNotice?: string | null;
   onBackToSite: () => void;
 }
 
 export function AuthGate({
   currentEmail,
+  emailVerified = true,
   isWrongAccount = false,
+  sessionNotice,
   onBackToSite,
 }: AuthGateProps) {
   const [loading, setLoading] = useState(false);
@@ -88,12 +92,27 @@ export function AuthGate({
           зберігаються у хмарі.
         </p>
 
+        {sessionNotice && (
+          <div className="mb-4 p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200">
+            {sessionNotice}
+          </div>
+        )}
+
         {isWrongAccount && (
           <div className="mb-5 p-3.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 space-y-2">
             <div>
-              Ви увійшли як <span className="font-mono font-semibold">{currentEmail}</span>, але
-              робочий простір NEXORA OS відкрито лише для адміністратора{' '}
-              <span className="font-mono font-semibold">{ADMIN_EMAIL}</span>.
+              {currentEmail?.toLowerCase() === ADMIN_EMAIL && !emailVerified ? (
+                <>
+                  Email облікового запису <span className="font-mono font-semibold">{currentEmail}</span>{' '}
+                  не підтверджено у Google/Firebase (`email_verified=false`).
+                </>
+              ) : (
+                <>
+                  Ви увійшли як <span className="font-mono font-semibold">{currentEmail}</span>, але
+                  робочий простір NEXORA OS відкрито лише для адміністратора{' '}
+                  <span className="font-mono font-semibold">{ADMIN_EMAIL}</span>.
+                </>
+              )}
             </div>
             <button
               type="button"
