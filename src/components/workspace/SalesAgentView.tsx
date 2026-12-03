@@ -19,6 +19,40 @@ interface SalesAgentResult {
   objectionHandlers: Array<{ objection: string; reply: string }>;
 }
 
+function normalizeSalesAgentResult(
+  raw: unknown,
+  fallbackBudget = 14000
+): SalesAgentResult {
+  const obj =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const recommendedServices = Array.isArray(obj.recommendedServices)
+    ? obj.recommendedServices.filter(
+        (s): s is string => typeof s === 'string' && s.trim().length > 0
+      )
+    : [];
+  const objectionHandlers = Array.isArray(obj.objectionHandlers)
+    ? obj.objectionHandlers
+        .filter((h): h is Record<string, unknown> => Boolean(h) && typeof h === 'object')
+        .map((h) => ({
+          objection: typeof h.objection === 'string' ? h.objection : '',
+          reply: typeof h.reply === 'string' ? h.reply : '',
+        }))
+        .filter((h) => h.objection || h.reply)
+    : [];
+  const budget = Number(obj.estimatedBudgetUah);
+  return {
+    needsAnalysis: typeof obj.needsAnalysis === 'string' ? obj.needsAnalysis : '',
+    recommendedServices,
+    estimatedBudgetUah:
+      Number.isFinite(budget) && budget > 0 ? Math.round(budget) : fallbackBudget,
+    commercialProposal:
+      typeof obj.commercialProposal === 'string' ? obj.commercialProposal : '',
+    outreachMessage:
+      typeof obj.outreachMessage === 'string' ? obj.outreachMessage : '',
+    objectionHandlers,
+  };
+}
+
 function buildCampaignTemplateResult(
   lead: LeadItem,
   availableServices: ServiceItem[]
@@ -212,9 +246,15 @@ export function SalesAgentView({
           })),
         },
       });
-      await updateLead(selectedLeadId, { ai_analysis: res.needsAnalysis });
-      setResult(res);
-      setOutreachDraft(res.outreachMessage);
+      const normalized = normalizeSalesAgentResult(
+        res,
+        currentLead.potential_amount || 14000
+      );
+      if (normalized.needsAnalysis) {
+        await updateLead(selectedLeadId, { ai_analysis: normalized.needsAnalysis });
+      }
+      setResult(normalized);
+      setOutreachDraft(normalized.outreachMessage);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Помилка AI Sales Agent.');
     } finally {
@@ -225,12 +265,19 @@ export function SalesAgentView({
   async function handleSaveAsProposalInvoice() {
     if (!selectedLeadId || !result) return;
     setError(null);
+    const servicesList = Array.isArray(result.recommendedServices)
+      ? result.recommendedServices
+      : [];
+    const proposalTitle =
+      servicesList.length > 0
+        ? `КП: ${servicesList.slice(0, 2).join(' + ')}`
+        : `КП для ${currentLead?.company_name || 'клієнта'}`;
     try {
       await createInvoice({
         leadId: selectedLeadId,
-        title: `КП: ${result.recommendedServices.slice(0, 2).join(' + ')}`,
+        title: proposalTitle,
         totalAmount: result.estimatedBudgetUah || 14000,
-        aiProposalText: result.commercialProposal,
+        aiProposalText: result.commercialProposal || '',
       });
       setStatusMessage('Комерційну пропозицію та рахунок збережено в CRM.');
     } catch (err) {
@@ -377,11 +424,14 @@ export function SalesAgentView({
               </div>
 
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Рекомендовані послуги: {result.recommendedServices.join(' · ')}
+                Рекомендовані послуги:{' '}
+                {Array.isArray(result.recommendedServices) && result.recommendedServices.length > 0
+                  ? result.recommendedServices.join(' · ')
+                  : 'Підбір під задачі клієнта'}
               </div>
 
               <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800 text-sm text-slate-700 dark:text-slate-200 whitespace-pre-line leading-relaxed">
-                {result.commercialProposal}
+                {result.commercialProposal || 'Комерційну пропозицію не сформовано.'}
               </div>
 
               <div className="flex flex-wrap items-center justify-end gap-3">
@@ -544,16 +594,18 @@ export function SalesAgentView({
                 Відповіді на типові заперечення
               </h2>
               <div className="space-y-4 divide-y divide-slate-100 dark:divide-slate-800">
-                {result.objectionHandlers.map((item, i) => (
-                  <div key={i} className={i > 0 ? 'pt-3' : ''}>
-                    <div className="text-xs font-semibold text-amber-600 dark:text-amber-400">
-                      Заперечення: «{item.objection}»
+                {(Array.isArray(result.objectionHandlers) ? result.objectionHandlers : []).map(
+                  (item, i) => (
+                    <div key={i} className={i > 0 ? 'pt-3' : ''}>
+                      <div className="text-xs font-semibold text-amber-600 dark:text-amber-400">
+                        Заперечення: «{item.objection}»
+                      </div>
+                      <p className="mt-1 text-sm text-slate-700 dark:text-slate-200">
+                        {item.reply}
+                      </p>
                     </div>
-                    <p className="mt-1 text-sm text-slate-700 dark:text-slate-200">
-                      {item.reply}
-                    </p>
-                  </div>
-                ))}
+                  )
+                )}
               </div>
             </div>
           </div>

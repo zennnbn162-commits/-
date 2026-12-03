@@ -273,16 +273,19 @@ export async function submitPublicLead(input: {
     handleFirestoreError(error, OperationType.CREATE, `leads/${id}`);
   }
 
-  // Best-effort server notification (Telegram alert if configured in Secrets)
+  // Best-effort server notification (Telegram alert if configured in Workspace or Secrets)
   try {
     await fetch('/api/public/notify-lead', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        leadId: id,
+        contactName,
         companyName: displayCompany,
         contactInfo,
         needs,
         serviceName,
+        budgetUah: potentialAmount,
         utmSource,
         utmCampaign,
       }),

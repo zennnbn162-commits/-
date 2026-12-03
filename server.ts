@@ -110,18 +110,78 @@ async function startServer() {
     res.json({ ok: true, service: 'NEXORA DIGITAL LAB', timestamp: nowIso() });
   });
 
-  // Best-effort Telegram notification when a public visitor submits an order to Firestore
-  app.post('/api/public/notify-lead', async (req, res) => {
-    const companyName = sanitizeText(req.body?.companyName, 160);
-    const contactInfo = sanitizeText(req.body?.contactInfo, 180);
-    const needs = sanitizeText(req.body?.needs, 600);
-    const serviceName = sanitizeText(req.body?.serviceName, 140) || 'Послуга NEXORA';
-    const utmSource = sanitizeText(req.body?.utmSource, 80);
-    const utmCampaign = sanitizeText(req.body?.utmCampaign, 80);
+  const publicInquiryHits = new Map<string, number[]>();
+  const recentLeadAlerts = new Map<string, number>();
 
-    if (!companyName || !contactInfo) {
-      res.status(400).json({ error: 'Некоректні дані сповіщення.' });
+  function isPublicInquiryRateLimited(ip: string): boolean {
+    const now = Date.now();
+    const windowMs = 60_000;
+    const maxRequests = 5;
+    if (publicInquiryHits.size > 500) {
+      for (const [k, stamps] of publicInquiryHits.entries()) {
+        const fresh = stamps.filter((t) => now - t < windowMs);
+        if (fresh.length === 0) publicInquiryHits.delete(k);
+        else publicInquiryHits.set(k, fresh);
+      }
+    }
+    const existing = (publicInquiryHits.get(ip) || []).filter((t) => now - t < windowMs);
+    if (existing.length >= maxRequests) {
+      publicInquiryHits.set(ip, existing);
+      return true;
+    }
+    existing.push(now);
+    publicInquiryHits.set(ip, existing);
+    return false;
+  }
+
+  // Secure public inquiry notification hook (keeps Telegram bot token & admin chat ID server-side)
+  app.post(['/api/public/notify-lead', '/api/public/inquiries'], async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Некоректний формат запиту.' });
       return;
+    }
+
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : '') ||
+      req.ip ||
+      req.socket.remoteAddress ||
+      'unknown';
+
+    if (isPublicInquiryRateLimited(clientIp)) {
+      res.status(429).json({
+        error: 'Забагато запитів з вашої адреси. Будь ласка, спробуйте через хвилину.',
+      });
+      return;
+    }
+
+    const companyName = sanitizeText(req.body.companyName, 160);
+    const contactName = sanitizeText(req.body.contactName, 120);
+    const contactInfo = sanitizeText(req.body.contactInfo, 180);
+    const needs = sanitizeText(req.body.needs, 600);
+    const serviceName = sanitizeText(req.body.serviceName, 140) || 'Послуга NEXORA';
+    const budgetUah = sanitizePositiveInt(req.body.budgetUah, 0);
+    const rawLeadId = sanitizeText(req.body.leadId, 64);
+    const leadId = /^[a-zA-Z0-9_-]{4,64}$/.test(rawLeadId) ? rawLeadId : '';
+    const utmSource = sanitizeText(req.body.utmSource, 80);
+    const utmCampaign = sanitizeText(req.body.utmCampaign, 80);
+
+    if (!companyName || contactInfo.length < 3) {
+      res.status(400).json({ error: 'Вкажіть назву компанії/ім’я та коректний контакт.' });
+      return;
+    }
+
+    const now = Date.now();
+    if (leadId) {
+      for (const [k, ts] of recentLeadAlerts.entries()) {
+        if (now - ts > 60_000) recentLeadAlerts.delete(k);
+      }
+      if (recentLeadAlerts.has(leadId)) {
+        res.json({ ok: true, sent: false, deduplicated: true });
+        return;
+      }
+      recentLeadAlerts.set(leadId, now);
     }
 
     const promoLine =
@@ -130,10 +190,13 @@ async function startServer() {
         : '';
 
     const tgText = [
-      'NEXORA DIGITAL LAB — Нова заявка з головної сторінки',
+      'NEXORA DIGITAL LAB — Нова заявка з сайту',
+      contactName && contactName !== companyName ? `Контактна особа: ${contactName}` : '',
       `Клієнт / Компанія: ${companyName}`,
       `Контакт: ${contactInfo}`,
       `Послуга: ${serviceName}`,
+      budgetUah > 0 ? `Орієнтовний бюджет: ${budgetUah} ₴` : '',
+      leadId ? `ID в CRM: ${leadId}` : '',
       promoLine,
       `Запит: ${needs || 'без додаткового опису'}`,
     ]
@@ -141,7 +204,7 @@ async function startServer() {
       .join('\n');
 
     const result = await sendTelegramMessage(tgText);
-    res.json({ ok: true, sent: result.sent });
+    res.json({ ok: true, sent: result.sent, reason: result.sent ? undefined : result.reason });
   });
 
   // --- Protected Server-Side AI & Telegram Proxy Routes ---
@@ -246,7 +309,8 @@ async function startServer() {
 
       res.json(output);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Помилка виклику AI Sales Agent.';
+      const message = formatGeminiError(err);
+      console.error('[ai/sales-agent]', message);
       res.status(502).json({ error: message });
     }
   });

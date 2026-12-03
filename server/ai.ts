@@ -119,7 +119,69 @@ ${catalogList}
   });
 
   const raw = (response.text ?? '{}').trim();
-  return JSON.parse(raw) as SalesAgentOutput;
+  const parsed = parseJsonObject(raw);
+  const recommendedServices = Array.isArray(parsed.recommendedServices)
+    ? parsed.recommendedServices
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .map((s) => s.trim())
+    : [];
+  const fallbackService = input.availableServices[0]?.name || 'Telegram-боти для бізнесу';
+  const rawBudget = Number(parsed.estimatedBudgetUah);
+  const estimatedBudgetUah =
+    Number.isFinite(rawBudget) && rawBudget > 0
+      ? Math.round(rawBudget)
+      : input.potentialAmount > 0
+        ? input.potentialAmount
+        : input.availableServices[0]?.price_uah || 14000;
+
+  const objectionHandlers = Array.isArray(parsed.objectionHandlers)
+    ? parsed.objectionHandlers
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => ({
+          objection: typeof item.objection === 'string' ? item.objection.trim() : '',
+          reply: typeof item.reply === 'string' ? item.reply.trim() : '',
+        }))
+        .filter((item) => item.objection.length > 0 && item.reply.length > 0)
+    : [];
+
+  return {
+    needsAnalysis:
+      typeof parsed.needsAnalysis === 'string' ? parsed.needsAnalysis.trim() : '',
+    recommendedServices: recommendedServices.length > 0 ? recommendedServices : [fallbackService],
+    estimatedBudgetUah,
+    commercialProposal:
+      typeof parsed.commercialProposal === 'string' ? parsed.commercialProposal.trim() : '',
+    outreachMessage:
+      typeof parsed.outreachMessage === 'string' ? parsed.outreachMessage.trim() : '',
+    objectionHandlers,
+  };
+}
+
+function parseJsonObject(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        const sliced = JSON.parse(candidate.slice(start, end + 1)) as unknown;
+        return sliced && typeof sliced === 'object' && !Array.isArray(sliced)
+          ? (sliced as Record<string, unknown>)
+          : {};
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
 }
 
 export interface DiscoveredProspect {
@@ -689,7 +751,15 @@ export async function generateContentPack(input: {
   });
 
   const raw = (response.text ?? '{}').trim();
-  return JSON.parse(raw) as MultiPlatformContentOutput;
+  const parsed = parseJsonObject(raw);
+  return {
+    headline: typeof parsed.headline === 'string' ? parsed.headline.trim() : input.topic,
+    telegramPost: typeof parsed.telegramPost === 'string' ? parsed.telegramPost.trim() : '',
+    instagramPost: typeof parsed.instagramPost === 'string' ? parsed.instagramPost.trim() : '',
+    tiktokScript: typeof parsed.tiktokScript === 'string' ? parsed.tiktokScript.trim() : '',
+    adCopy: typeof parsed.adCopy === 'string' ? parsed.adCopy.trim() : '',
+    hashtags: typeof parsed.hashtags === 'string' ? parsed.hashtags.trim() : '',
+  };
 }
 
 export async function runNexoraAssistant(input: {
