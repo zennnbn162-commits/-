@@ -26,6 +26,9 @@ export interface PublishSocialPostPayload {
  * керування токенами доступу, оновлення токенів, збір аналітики, автопілот білборду та публікацію постів.
  */
 export class MarketingOAuthClientService {
+  private activeOAuthPopup: Window | null = null;
+  private expectedOAuthOrigin: string | null = null;
+
   public async getIntegrationsStatus(token: string): Promise<IntegrationsStatus> {
     return apiRequest<IntegrationsStatus>('/api/integrations', { token });
   }
@@ -96,14 +99,33 @@ export class MarketingOAuthClientService {
       provider === 'meta'
         ? '/api/integrations/meta/oauth-url'
         : '/api/integrations/tiktok/oauth-url';
-    const { url } = await apiRequest<{ url: string }>(endpoint, { token });
+    const { url, targetOrigin } = await apiRequest<{ url: string; targetOrigin?: string }>(
+      endpoint,
+      { token }
+    );
+
+    let normalizedExpectedOrigin: string | null = null;
+    if (typeof targetOrigin === 'string' && targetOrigin) {
+      try {
+        const parsedOrigin = new URL(targetOrigin);
+        if (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:') {
+          normalizedExpectedOrigin = parsedOrigin.origin;
+        }
+      } catch {
+        normalizedExpectedOrigin = null;
+      }
+    }
+    this.expectedOAuthOrigin = normalizedExpectedOrigin || window.location.origin;
 
     const popup = window.open(url, `${provider}_oauth2_popup`, 'width=620,height=720');
     if (!popup) {
+      this.activeOAuthPopup = null;
+      this.expectedOAuthOrigin = null;
       throw new Error(
         'Браузер заблокував спливаюче вікно OAuth2. Дозвольте pop-up для цього сайту або вставте Access Token нижче.'
       );
     }
+    this.activeOAuthPopup = popup;
     return { redirectToProvider: true };
   }
 
@@ -113,26 +135,53 @@ export class MarketingOAuthClientService {
   ): () => void {
     const handler = (event: MessageEvent) => {
       const origin = event.origin || '';
-      if (
-        !origin.endsWith('.run.app') &&
-        !origin.includes('localhost') &&
-        origin !== window.location.origin
-      ) {
+      const allowedOrigins = new Set<string>([window.location.origin]);
+      if (this.expectedOAuthOrigin) {
+        allowedOrigins.add(this.expectedOAuthOrigin);
+      }
+      if (!origin || !allowedOrigins.has(origin)) {
         return;
       }
 
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+      if (!event.source || !this.activeOAuthPopup || event.source !== this.activeOAuthPopup) {
+        return;
+      }
+
+      const data = event.data;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return;
+      }
+      const record = data as Record<string, unknown>;
+      if (record.type !== 'OAUTH_AUTH_SUCCESS' && record.type !== 'OAUTH_AUTH_ERROR') {
+        return;
+      }
+
+      const rawProvider = record.provider;
+      if (rawProvider !== 'instagram' && rawProvider !== 'tiktok') {
+        return;
+      }
+
+      const cleanMessage =
+        typeof record.message === 'string' ? record.message.trim().slice(0, 300) : undefined;
+
+      this.activeOAuthPopup = null;
+
+      if (record.type === 'OAUTH_AUTH_SUCCESS') {
         onSuccess({
-          provider: event.data?.provider === 'tiktok' ? 'tiktok' : 'instagram',
-          message: event.data?.message,
+          provider: rawProvider,
+          message: cleanMessage,
         });
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        onError(event.data?.message || 'Помилка OAuth2-авторизації.');
+      } else {
+        onError(cleanMessage || 'Помилка OAuth2-авторизації.');
       }
     };
 
     window.addEventListener('message', handler);
-    return () => window.removeEventListener('message', handler);
+    return () => {
+      window.removeEventListener('message', handler);
+      this.activeOAuthPopup = null;
+      this.expectedOAuthOrigin = null;
+    };
   }
 
   public async connectWithAccessToken(

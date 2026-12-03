@@ -61,6 +61,9 @@ export async function apiRequest<T>(
       unauthorizedHandler();
     }
     const errObj = data as { error?: string };
+    if (res.status === 403 && !errObj?.error) {
+      throw new Error('Доступ заборонено (403). Перевірте права адміністратора NEXORA OS.');
+    }
     throw new Error(errObj?.error || `Помилка запиту (${res.status})`);
   }
 

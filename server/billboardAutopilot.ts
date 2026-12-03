@@ -11,7 +11,7 @@ import {
   saveImgbbApiKey,
   sendTelegramPhotoFile,
 } from './integrations.ts';
-import { maskSecret } from './security.ts';
+import { isSafeHttpUrl, maskSecret, safeLogError } from './security.ts';
 
 export interface BillboardSlot {
   id: string;
@@ -257,10 +257,13 @@ export function updateBillboardAutopilotConfig(patch: {
     saveImgbbApiKey(patch.imgbbApiKey.trim());
   }
 
-  const nextLandingUrl =
-    typeof patch.landingUrl === 'string'
-      ? patch.landingUrl.trim().slice(0, 400)
-      : current.landingUrl;
+  let nextLandingUrl = current.landingUrl;
+  if (typeof patch.landingUrl === 'string') {
+    const candidateUrl = patch.landingUrl.trim().slice(0, 400);
+    if (!candidateUrl || isSafeHttpUrl(candidateUrl)) {
+      nextLandingUrl = candidateUrl;
+    }
+  }
 
   const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
   const nextInterval =
@@ -477,7 +480,7 @@ export function startBillboardScheduler(): void {
     if (!Number.isFinite(dueMs) || Date.now() < dueMs) return;
 
     void runBillboardCycle('auto').catch((err) => {
-      console.error('[BillboardAutopilot] Scheduler tick error:', err);
+      safeLogError('BillboardAutopilot', err);
     });
   }, 60_000);
 }

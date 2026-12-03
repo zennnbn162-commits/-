@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
@@ -233,6 +233,7 @@ export function PublicStudio({
     utmCampaign: '',
   });
 
+  const formOpenedAtRef = useRef<number>(Date.now());
   const [formData, setFormData] = useState({
     contactName: '',
     companyName: '',
@@ -241,6 +242,7 @@ export function PublicStudio({
     serviceId: '',
     budgetUah: '',
     needs: '',
+    websiteUrl: '',
   });
   const [submitting, setSubmitting] = useState(false);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
@@ -367,10 +369,13 @@ export function PublicStudio({
         utmSource: utmMeta.utmSource,
         utmMedium: utmMeta.utmMedium,
         utmCampaign: utmMeta.utmCampaign,
+        _hp: formData.websiteUrl,
+        submittedAfterMs: Date.now() - formOpenedAtRef.current,
       });
       setSubmitSuccess(
         `${res.message} Ми отримали ваш контакт і зв’яжемося найближчим часом.`
       );
+      formOpenedAtRef.current = Date.now();
       setFormData((prev) => ({
         ...prev,
         contactName: '',
@@ -378,6 +383,7 @@ export function PublicStudio({
         contactInfo: '',
         budgetUah: '',
         needs: '',
+        websiteUrl: '',
       }));
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Не вдалося надіслати заявку.');
@@ -1022,6 +1028,20 @@ export function PublicStudio({
               {/* Right Form Card */}
               <div className="lg:col-span-7 p-6 sm:p-8 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322]">
                 <form onSubmit={handleSubmitOrder} className="space-y-5">
+                  <div className="hidden" aria-hidden="true">
+                    <label htmlFor="websiteUrl">Website</label>
+                    <input
+                      id="websiteUrl"
+                      name="websiteUrl"
+                      type="text"
+                      tabIndex={-1}
+                      autoComplete="off"
+                      value={formData.websiteUrl}
+                      onChange={(e) =>
+                        setFormData({ ...formData, websiteUrl: e.target.value })
+                      }
+                    />
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                     <div>
                       <label
@@ -1034,6 +1054,7 @@ export function PublicStudio({
                         id="contactName"
                         type="text"
                         required
+                        maxLength={120}
                         value={formData.contactName}
                         onChange={(e) =>
                           setFormData({ ...formData, contactName: e.target.value })
@@ -1052,6 +1073,7 @@ export function PublicStudio({
                       <input
                         id="companyName"
                         type="text"
+                        maxLength={160}
                         value={formData.companyName}
                         onChange={(e) =>
                           setFormData({ ...formData, companyName: e.target.value })
@@ -1074,6 +1096,7 @@ export function PublicStudio({
                         id="contactInfo"
                         type="text"
                         required
+                        maxLength={180}
                         value={formData.contactInfo}
                         onChange={(e) =>
                           setFormData({ ...formData, contactInfo: e.target.value })
@@ -1161,6 +1184,7 @@ export function PublicStudio({
                     <textarea
                       id="needs"
                       rows={3}
+                      maxLength={1300}
                       value={formData.needs}
                       onChange={(e) => setFormData({ ...formData, needs: e.target.value })}
                       placeholder="Опишіть, що потрібно автоматизувати, створити або запустити..."

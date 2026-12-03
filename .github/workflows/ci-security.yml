@@ -1,0 +1,37 @@
+name: NEXORA Security & Build CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  security-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Lint Firestore Security Rules
+        run: npx eslint firestore.rules
+
+      - name: Run automated security tests
+        run: npx tsx --test tests/*.test.ts
+
+      - name: Production Vite bundle check
+        run: npm run build

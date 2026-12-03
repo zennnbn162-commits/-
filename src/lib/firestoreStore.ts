@@ -13,7 +13,12 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  getOptionalAppCheckHeader,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
 import {
   DEFAULT_AUTOMATION_RULES,
   DEFAULT_SERVICES,
@@ -225,7 +230,13 @@ export async function submitPublicLead(input: {
   utmSource?: string;
   utmMedium?: string;
   utmCampaign?: string;
+  _hp?: string;
+  submittedAfterMs?: number;
 }): Promise<{ id: string; message: string }> {
+  if (typeof input._hp === 'string' && input._hp.trim().length > 0) {
+    throw new Error('Запит відхилено перевіркою захисту форми.');
+  }
+
   const contactName = clip(input.contactName, 120);
   const contactInfo = clip(input.contactInfo, 180);
   if (!contactName || contactInfo.length < 3) {
@@ -275,9 +286,13 @@ export async function submitPublicLead(input: {
 
   // Best-effort server notification (Telegram alert if configured in Workspace or Secrets)
   try {
+    const appCheckHeaders = await getOptionalAppCheckHeader();
     await fetch('/api/public/notify-lead', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...appCheckHeaders,
+      },
       body: JSON.stringify({
         leadId: id,
         contactName,
@@ -288,6 +303,10 @@ export async function submitPublicLead(input: {
         budgetUah: potentialAmount,
         utmSource,
         utmCampaign,
+        submittedAfterMs:
+          typeof input.submittedAfterMs === 'number' && Number.isFinite(input.submittedAfterMs)
+            ? Math.max(0, Math.round(input.submittedAfterMs))
+            : undefined,
       }),
     });
   } catch {

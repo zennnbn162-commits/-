@@ -166,6 +166,32 @@ db.exec(`
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS rate_limits (
+    key TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL,
+    count INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS inquiry_dedup (
+    key_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    start_ticket TEXT NOT NULL DEFAULT '',
+    ticket_used INTEGER NOT NULL DEFAULT 0,
+    provider TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    target_origin TEXT NOT NULL,
+    auth_url TEXT NOT NULL DEFAULT '',
+    code_verifier TEXT NOT NULL DEFAULT '',
+    initiator_uid TEXT NOT NULL,
+    session_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
 `);
 
 export const LEAD_STATUSES = [
@@ -198,6 +224,270 @@ export function setSetting(key: string, value: string): void {
      VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   ).run(key, value, nowIso());
+}
+
+export interface RateLimitDecision {
+  allowed: boolean;
+  remaining: number;
+  retryAfterSec: number;
+}
+
+export function consumeRateLimit(
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): RateLimitDecision {
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Periodic opportunistic pruning to keep table compact
+    if (Math.random() < 0.05) {
+      db.prepare('DELETE FROM rate_limits WHERE window_start < ?').run(now - Math.max(windowMs * 4, 3_600_000));
+    }
+    const existing = db
+      .prepare('SELECT window_start, count FROM rate_limits WHERE key = ?')
+      .get(key) as { window_start: number; count: number } | undefined;
+
+    if (!existing || now - existing.window_start >= windowMs) {
+      db.prepare(
+        `INSERT INTO rate_limits (key, window_start, count)
+         VALUES (?, ?, 1)
+         ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = 1`
+      ).run(key, now);
+      db.exec('COMMIT');
+      return {
+        allowed: true,
+        remaining: Math.max(0, maxRequests - 1),
+        retryAfterSec: Math.ceil(windowMs / 1000),
+      };
+    }
+
+    if (existing.count >= maxRequests) {
+      const retryAfterMs = Math.max(1000, windowMs - (now - existing.window_start));
+      db.exec('COMMIT');
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec: Math.ceil(retryAfterMs / 1000),
+      };
+    }
+
+    const nextCount = existing.count + 1;
+    db.prepare('UPDATE rate_limits SET count = ? WHERE key = ?').run(nextCount, key);
+    db.exec('COMMIT');
+    return {
+      allowed: true,
+      remaining: Math.max(0, maxRequests - nextCount),
+      retryAfterSec: Math.ceil((windowMs - (now - existing.window_start)) / 1000),
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function registerDeduplication(keyHash: string, ttlMs: number): boolean {
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM inquiry_dedup WHERE expires_at <= ?').run(now);
+    const existing = db
+      .prepare('SELECT expires_at FROM inquiry_dedup WHERE key_hash = ?')
+      .get(keyHash) as { expires_at: number } | undefined;
+    if (existing && existing.expires_at > now) {
+      db.exec('COMMIT');
+      return false;
+    }
+    db.prepare(
+      `INSERT INTO inquiry_dedup (key_hash, expires_at)
+       VALUES (?, ?)
+       ON CONFLICT(key_hash) DO UPDATE SET expires_at = excluded.expires_at`
+    ).run(keyHash, now + ttlMs);
+    db.exec('COMMIT');
+    return true;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export interface StoredOAuthState {
+  state: string;
+  startTicket: string;
+  provider: 'meta' | 'tiktok';
+  redirectUri: string;
+  targetOrigin: string;
+  authUrl: string;
+  codeVerifier: string;
+  initiatorUid: string;
+  sessionHash: string;
+  expiresAt: number;
+}
+
+export function createOAuthStateRecord(record: StoredOAuthState): void {
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
+    db.prepare(
+      `INSERT INTO oauth_states (
+         state, start_ticket, ticket_used, provider, redirect_uri, target_origin,
+         auth_url, code_verifier, initiator_uid, session_hash, expires_at, created_at
+       ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      record.state,
+      record.startTicket,
+      record.provider,
+      record.redirectUri,
+      record.targetOrigin,
+      record.authUrl,
+      record.codeVerifier,
+      record.initiatorUid,
+      record.sessionHash,
+      record.expiresAt,
+      now
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function consumeOAuthStartTicket(
+  startTicket: string,
+  provider: 'meta' | 'tiktok'
+): {
+  state: string;
+  redirectUri: string;
+  authUrl: string;
+  codeVerifier: string;
+  initiatorUid: string;
+  sessionHash: string;
+  expiresAt: number;
+} | null {
+  if (!startTicket) return null;
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
+    const row = db
+      .prepare(
+        `SELECT state, ticket_used, provider, redirect_uri, auth_url, code_verifier, initiator_uid, session_hash, expires_at
+         FROM oauth_states WHERE start_ticket = ?`
+      )
+      .get(startTicket) as
+      | {
+          state: string;
+          ticket_used: number;
+          provider: string;
+          redirect_uri: string;
+          auth_url: string;
+          code_verifier: string;
+          initiator_uid: string;
+          session_hash: string;
+          expires_at: number;
+        }
+      | undefined;
+    if (!row || row.ticket_used !== 0 || row.provider !== provider || row.expires_at <= now || !row.auth_url) {
+      db.exec('COMMIT');
+      return null;
+    }
+    db.prepare('UPDATE oauth_states SET ticket_used = 1, start_ticket = ? WHERE state = ?').run(
+      '',
+      row.state
+    );
+    db.exec('COMMIT');
+    return {
+      state: row.state,
+      redirectUri: row.redirect_uri,
+      authUrl: row.auth_url,
+      codeVerifier: row.code_verifier,
+      initiatorUid: row.initiator_uid,
+      sessionHash: row.session_hash,
+      expiresAt: row.expires_at,
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function consumeOAuthStateRecord(
+  state: string,
+  provider: 'meta' | 'tiktok'
+): StoredOAuthState | null {
+  if (!state) return null;
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
+    const row = db
+      .prepare(
+        `SELECT state, start_ticket, provider, redirect_uri, target_origin, auth_url, code_verifier, initiator_uid, session_hash, expires_at
+         FROM oauth_states WHERE state = ?`
+      )
+      .get(state) as
+      | {
+          state: string;
+          start_ticket: string;
+          provider: string;
+          redirect_uri: string;
+          target_origin: string;
+          auth_url: string;
+          code_verifier: string;
+          initiator_uid: string;
+          session_hash: string;
+          expires_at: number;
+        }
+      | undefined;
+
+    if (!row || row.provider !== provider || row.expires_at <= now) {
+      if (row) {
+        db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
+      }
+      db.exec('COMMIT');
+      return null;
+    }
+
+    db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
+    db.exec('COMMIT');
+    return {
+      state: row.state,
+      startTicket: row.start_ticket,
+      provider: row.provider as 'meta' | 'tiktok',
+      redirectUri: row.redirect_uri,
+      targetOrigin: row.target_origin,
+      authUrl: row.auth_url,
+      codeVerifier: row.code_verifier,
+      initiatorUid: row.initiator_uid,
+      sessionHash: row.session_hash,
+      expiresAt: row.expires_at,
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
 }
 
 function ensureServicesColumns(): void {

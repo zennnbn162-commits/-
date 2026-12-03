@@ -98,7 +98,9 @@ service cloud.firestore {
       return isValidLead(data)
         && data.status == 'Новий'
         && data.source == 'Сайт NEXORA'
+        && data.reminder_at == ''
         && data.ai_analysis == ''
+        && data.potential_amount <= 10000000
         && data.createdAt == request.time
         && data.updatedAt == request.time;
     }
@@ -459,9 +461,12 @@ service cloud.firestore {
       allow get: if isAdmin() && isValidId(docId);
       allow list: if isAdmin();
       allow create: if isAdmin() && isValidId(docId) && isValidSystemBootstrap(incoming())
+        && incoming().bootstrapped == true
         && incoming().createdAt == request.time;
       allow update: if isAdmin() && isValidId(docId) && isValidSystemBootstrap(incoming())
+        && incoming().bootstrapped == true
         && incoming().createdAt == existing().createdAt;
+      allow delete: if false;
     }
   }
 }

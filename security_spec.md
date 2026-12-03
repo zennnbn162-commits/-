@@ -3,7 +3,7 @@
 ## 1. Data Invariants
 1. **Admin Identity**: Only a verified Firebase Auth user whose email matches `zennnbn162@gmail.com` (`email_verified == true`) has admin access (`isAdmin()`).
 2. **PII Isolation**: Customer PII (`leads`, `leads/{leadId}/interactions`, `invoices`) can NEVER be read, listed, updated, or deleted by unauthenticated or non-admin callers.
-3. **Public Lead Capture**: Unauthenticated public visitors may only `create` a `leads/{leadId}` document with `status == 'Новий'`, `source == 'Сайт NEXORA'`, `ai_analysis == ''`, server `request.time` timestamps (`createdAt == request.time && updatedAt == request.time`), strict field allowlist, and bounded field lengths.
+3. **Public Lead Capture**: Unauthenticated public visitors may only `create` a `leads/{leadId}` document with `status == 'Новий'`, `source == 'Сайт NEXORA'`, `reminder_at == ''`, `ai_analysis == ''`, `potential_amount <= 10000000`, server `request.time` timestamps (`createdAt == request.time && updatedAt == request.time`), strict field allowlist, and bounded field lengths.
 4. **Relational Integrity**: Every `leads/{leadId}/interactions/{interactionId}` requires its parent `/leads/{leadId}` to exist and `lead_id == leadId`; every `invoices/{invoiceId}` requires its referenced `/leads/$(incoming().lead_id)` to exist.
 5. **Ad Budget Gate**: An `ad_campaigns` document cannot have `status == 'Активна'` unless `budget_confirmed == 1`.
 6. **Immutability & Timestamps**: `createdAt` is immutable on update and must equal `request.time` on create; `updatedAt` must equal `request.time` on create and update. All document IDs match `^[a-zA-Z0-9_\-]+$` (`<= 128` chars).

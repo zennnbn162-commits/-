@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getSetting, setSetting } from './db.ts';
-import { decryptSecret, encryptSecret, isSafeHttpUrl, maskSecret } from './security.ts';
+import { consumeRateLimit, getSetting, setSetting } from './db.ts';
+import {
+  assertSafeOutboundUrl,
+  decryptSecret,
+  encryptSecret,
+  maskSecret,
+  redactSecrets,
+  safeFetchWithRedirects,
+} from './security.ts';
 
 export interface TelegramConfig {
   token: string;
@@ -198,7 +205,9 @@ export async function verifyMetaToken(token: string): Promise<{
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Помилка мережі при зверненні до Meta Graph API.',
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка мережі при зверненні до Meta Graph API.'
+      ),
     };
   }
 }
@@ -484,7 +493,9 @@ export async function verifyTikTokToken(token: string): Promise<{
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Помилка мережі при зверненні до TikTok API.',
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка мережі при зверненні до TikTok API.'
+      ),
     };
   }
 }
@@ -501,11 +512,17 @@ export function disconnectMetaToken(): void {
   setSetting('meta_token_expires_at', '');
 }
 
-export function saveTikTokToken(token: string, accountLabel: string): void {
+export function saveTikTokToken(
+  token: string,
+  accountLabel: string,
+  options: { preserveRefreshToken?: boolean } = {}
+): void {
   setSetting('tiktok_access_token_enc', encryptSecret(token));
   setSetting('tiktok_account_label', accountLabel.slice(0, 140));
-  setSetting('tiktok_refresh_token_enc', '');
-  setSetting('tiktok_token_expires_at', '');
+  if (!options.preserveRefreshToken) {
+    setSetting('tiktok_refresh_token_enc', '');
+    setSetting('tiktok_token_expires_at', '');
+  }
 }
 
 export function disconnectTikTokToken(): void {
@@ -548,7 +565,9 @@ export async function verifyTelegramBot(token: string): Promise<{
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Помилка мережі при зверненні до Telegram Bot API.',
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка мережі при зверненні до Telegram Bot API.'
+      ),
     };
   }
 }
@@ -633,7 +652,9 @@ export async function detectTelegramChats(overrideToken?: string): Promise<{
     return {
       ok: false,
       chats: [],
-      error: err instanceof Error ? err.message : 'Помилка мережі при зверненні до Telegram Bot API.',
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка мережі при зверненні до Telegram Bot API.'
+      ),
     };
   }
 }
@@ -659,25 +680,38 @@ export async function sendTelegramMessage(
     };
   }
 
+  const rl = consumeRateLimit('tg_outbound_global', 25, 60_000);
+  if (!rl.allowed) {
+    return {
+      sent: false,
+      reason: `Перевищено ліміт відправки сповіщень Telegram. Повторіть через ${rl.retryAfterSec} с.`,
+    };
+  }
+
   try {
     const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: targetChat,
-        text,
+        text: text.slice(0, 4000),
       }),
       signal: AbortSignal.timeout(8000),
     });
     const data = (await res.json()) as { ok?: boolean; description?: string };
     if (!res.ok || !data.ok) {
-      return { sent: false, reason: data.description || 'Telegram API повернув помилку.' };
+      return {
+        sent: false,
+        reason: redactSecrets(data.description || 'Telegram API повернув помилку.'),
+      };
     }
     return { sent: true };
   } catch (err) {
     return {
       sent: false,
-      reason: err instanceof Error ? err.message : 'Помилка відправки в Telegram.',
+      reason: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка відправки в Telegram.'
+      ),
     };
   }
 }
@@ -717,6 +751,14 @@ export async function sendTelegramPhotoFile(
     return sendTelegramMessage(caption, overrideChatId);
   }
 
+  const rl = consumeRateLimit('tg_outbound_global', 25, 60_000);
+  if (!rl.allowed) {
+    return {
+      sent: false,
+      reason: `Перевищено ліміт відправки сповіщень Telegram. Повторіть через ${rl.retryAfterSec} с.`,
+    };
+  }
+
   try {
     const fileBuf = fs.readFileSync(filePath);
     const form = new FormData();
@@ -731,13 +773,18 @@ export async function sendTelegramPhotoFile(
     });
     const data = (await res.json()) as { ok?: boolean; description?: string };
     if (!res.ok || !data.ok) {
-      return { sent: false, reason: data.description || 'Telegram sendPhoto повернув помилку.' };
+      return {
+        sent: false,
+        reason: redactSecrets(data.description || 'Telegram sendPhoto повернув помилку.'),
+      };
     }
     return { sent: true };
   } catch (err) {
     return {
       sent: false,
-      reason: err instanceof Error ? err.message : 'Помилка відправки фото в Telegram.',
+      reason: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка відправки фото в Telegram.'
+      ),
     };
   }
 }
@@ -835,7 +882,9 @@ export async function resolveOrUploadPublicBannerUrl(assetPath: string): Promise
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Помилка автозавантаження банера на ImgBB.',
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка автозавантаження банера на ImgBB.'
+      ),
     };
   }
 }
@@ -1159,12 +1208,16 @@ export async function publishSocialPost(input: {
     }
   }
 
-  if (!mediaUrl || !isSafeHttpUrl(mediaUrl)) {
+  try {
+    await assertSafeOutboundUrl(mediaUrl, {
+      httpsOnly: input.platform === 'TikTok',
+    });
+  } catch {
     return {
       ok: false,
       error:
         input.platform === 'Instagram'
-          ? 'Для публікації через Instagram Graph API вкажіть публічне HTTPS-посилання на зображення або оберіть локальний креатив після підключення ImgBB API Key.'
+          ? 'Для публікації через Instagram Graph API вкажіть публічне HTTPS-посилання на зображення (внутрішні та приватні IP/URL заблоковано).'
           : 'Для публікації через TikTok Content Posting API вкажіть публічне HTTPS-посилання на відео (.mp4).',
     };
   }
@@ -1199,15 +1252,22 @@ export async function publishSocialPost(input: {
         };
       }
 
-      // Pre-flight перевірка реального Content-Type, щоб виявити HTML-сторінку чи PNG/WebP до виклику Meta API
+      // SSRF-захищена pre-flight перевірка з валідацією редіректів і DNS
       try {
-        const probeRes = await fetch(mediaUrl, {
-          method: 'GET',
-          headers: { Range: 'bytes=0-0' },
-          redirect: 'follow',
-          signal: AbortSignal.timeout(5000),
-        });
+        const probeRes = await safeFetchWithRedirects(
+          mediaUrl,
+          {
+            method: 'GET',
+            headers: { Range: 'bytes=0-0' },
+          },
+          { maxRedirects: 3, timeoutMs: 5000 }
+        );
         const ct = (probeRes.headers.get('content-type') || '').toLowerCase();
+        try {
+          await probeRes.body?.cancel();
+        } catch {
+          // ignore stream cancel errors
+        }
         if (!probeRes.ok) {
           return {
             ok: false,
@@ -1227,7 +1287,10 @@ export async function publishSocialPost(input: {
             error: `Instagram Graph API підтримує для фото лише формат JPEG (.jpg/.jpeg), а це посилання віддає «${ct}». Завантажте банер кнопкою «Завантажити JPG» (він вже у форматі JPEG).`,
           };
         }
-      } catch {
+      } catch (probeErr) {
+        if (probeErr instanceof Error && /SSRF|Заборонен|приватних/i.test(probeErr.message)) {
+          return { ok: false, error: probeErr.message };
+        }
         // Якщо сервер хостингу не підтримує Range/швидкий probe, продовжуємо виклик до Meta API
       }
 
@@ -1299,7 +1362,9 @@ export async function publishSocialPost(input: {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Помилка мережі при публікації в Instagram.',
+        error: redactSecrets(
+          err instanceof Error ? err.message : 'Помилка мережі при публікації в Instagram.'
+        ),
       };
     }
   }
@@ -1351,7 +1416,9 @@ export async function publishSocialPost(input: {
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Помилка мережі при публікації в TikTok.',
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка мережі при публікації в TikTok.'
+      ),
     };
   }
 }

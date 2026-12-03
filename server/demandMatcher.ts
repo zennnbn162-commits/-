@@ -1,4 +1,5 @@
 import type { DiscoveredProspect } from './ai.ts';
+import { redactSecrets, safeFetchWithRedirects } from './security.ts';
 
 interface ServiceMatchRule {
   serviceName: string;
@@ -345,13 +346,16 @@ export async function scanPublicTelegramChannels(
     slugs.map(async (slug) => {
       const publicUrl = `https://t.me/s/${slug}`;
       try {
-        const res = await fetch(publicUrl, {
-          headers: {
-            'User-Agent': 'NEXORA-DemandRadar/1.0',
-            Accept: 'text/html',
+        const res = await safeFetchWithRedirects(
+          publicUrl,
+          {
+            headers: {
+              'User-Agent': 'NEXORA-DemandRadar/1.0',
+              Accept: 'text/html',
+            },
           },
-          signal: AbortSignal.timeout(8000),
-        });
+          { httpsOnly: true, maxRedirects: 2, timeoutMs: 8000 }
+        );
         if (!res.ok) {
           channelNotes.push(`@${slug}: HTTP ${res.status}`);
           return;
@@ -418,7 +422,7 @@ export async function scanPublicTelegramChannels(
         }
       } catch (err) {
         channelNotes.push(
-          `@${slug}: ${err instanceof Error ? err.message : 'помилка завантаження'}`
+          `@${slug}: ${redactSecrets(err instanceof Error ? err.message : 'помилка завантаження')}`
         );
       }
     })
@@ -446,13 +450,16 @@ export async function scanFreelancehuntProjects(
 }> {
   const feedUrl = 'https://freelancehunt.com/projects.rss';
   try {
-    const res = await fetch(feedUrl, {
-      headers: {
-        'User-Agent': 'NEXORA-DemandRadar/1.0',
-        Accept: 'application/rss+xml, application/xml, text/xml',
+    const res = await safeFetchWithRedirects(
+      feedUrl,
+      {
+        headers: {
+          'User-Agent': 'NEXORA-DemandRadar/1.0',
+          Accept: 'application/rss+xml, application/xml, text/xml',
+        },
       },
-      signal: AbortSignal.timeout(8000),
-    });
+      { httpsOnly: true, maxRedirects: 2, timeoutMs: 8000 }
+    );
     if (!res.ok) {
       return { prospects: [], sources: [] };
     }

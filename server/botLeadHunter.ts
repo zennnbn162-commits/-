@@ -11,6 +11,7 @@ import {
 } from './demandMatcher.ts';
 import { resolveTelegramConfig, sendTelegramMessage } from './integrations.ts';
 import { searchOpenStreetMapBusinesses } from './osmSearch.ts';
+import { redactSecrets } from './security.ts';
 
 export type HunterMode = 'demand' | 'business' | 'both';
 
@@ -108,7 +109,7 @@ export function formatGeminiError(err: unknown): string {
   if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429')) {
     return 'Перевищено квоту Gemini API (429 RESOURCE_EXHAUSTED). Безкоштовний тариф має обмежені ліміти — перевірте їх на https://ai.dev/rate-limit або підключіть ключ із білінгом у Settings > Secrets.';
   }
-  return rawMsg;
+  return redactSecrets(rawMsg);
 }
 
 function readConfig(): BotHunterConfig {
@@ -397,7 +398,10 @@ export async function clearTelegramBotWebhook(): Promise<{ ok: boolean; error?: 
     }
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Помилка запиту до Telegram.' };
+    return {
+      ok: false,
+      error: redactSecrets(err instanceof Error ? err.message : 'Помилка запиту до Telegram.'),
+    };
   }
 }
 

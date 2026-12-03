@@ -1,9 +1,24 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import path from 'node:path';
-import express from 'express';
+import express, { type Request } from 'express';
+import helmet from 'helmet';
 import { createServer as createViteServer } from 'vite';
-import { nowIso, setSetting } from './server/db.ts';
-import { encryptSecret, requireAuth } from './server/security.ts';
+import {
+  consumeRateLimit,
+  nowIso,
+  registerDeduplication,
+  setSetting,
+} from './server/db.ts';
+import {
+  encryptSecret,
+  normalizeClientIp,
+  parseCookies,
+  redactSecrets,
+  requireAuth,
+  safeLogError,
+  verifyOptionalAppCheck,
+} from './server/security.ts';
 import {
   generateContentPack,
   runAiSalesAgent,
@@ -48,16 +63,43 @@ import {
 } from './server/billboardAutopilot.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
+const OAUTH_BIND_COOKIE = 'nexora_oauth_bind';
 
 function sanitizeText(val: unknown, maxLen = 2000): string {
   if (typeof val !== 'string') return '';
-  return val.trim().slice(0, maxLen);
+  return val
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLen);
 }
 
-function sanitizePositiveInt(val: unknown, fallback = 0): number {
+function sanitizePositiveInt(val: unknown, fallback = 0, max = 100_000_000): number {
   const num = Number(val);
   if (!Number.isFinite(num) || num < 0) return fallback;
-  return Math.round(num);
+  return Math.min(max, Math.round(num));
+}
+
+function isPlausibleContactInfo(val: string): boolean {
+  const trimmed = val.trim();
+  if (trimmed.length < 3 || trimmed.length > 180) return false;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed)) return true;
+  if (/^@[a-zA-Z0-9_]{3,64}$/.test(trimmed) || /t\.me\/[a-zA-Z0-9_]{3,64}/i.test(trimmed)) {
+    return true;
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 9 && digits.length <= 15) return true;
+  return trimmed.length >= 5;
+}
+
+function getRequestHostOrigin(req: Request): string | undefined {
+  const host = req.get('host');
+  if (!host) return undefined;
+  const proto = req.protocol === 'https' || req.secure ? 'https' : 'http';
+  return `${proto}://${host}`;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  return req.secure || req.protocol === 'https';
 }
 
 function escapeHtml(value: string): string {
@@ -72,14 +114,17 @@ function escapeHtml(value: string): string {
 function renderOAuthCallbackHtml(
   provider: 'instagram' | 'tiktok',
   ok: boolean,
-  message: string
+  message: string,
+  targetOrigin: string
 ): string {
+  const cleanMsg = redactSecrets(message).slice(0, 300);
   const payload = JSON.stringify({
     type: ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
     provider,
-    message,
+    message: cleanMsg,
   });
-  const safeMsg = escapeHtml(message);
+  const safeTargetOriginLiteral = JSON.stringify(targetOrigin);
+  const safeMsg = escapeHtml(cleanMsg);
   return `<!doctype html>
 <html lang="uk">
   <head><meta charset="utf-8"><title>NEXORA OAuth</title></head>
@@ -90,10 +135,11 @@ function renderOAuthCallbackHtml(
     </div>
     <script>
       try {
-        if (window.opener) {
-          window.opener.postMessage(${payload}, '*');
+        var targetOrigin = ${safeTargetOriginLiteral} || window.location.origin;
+        if (window.opener && targetOrigin && /^https?:\/\/[^*\s]+$/.test(targetOrigin)) {
+          window.opener.postMessage(${payload}, targetOrigin);
           setTimeout(function () { window.close(); }, 350);
-        } else {
+        } else if (!window.opener) {
           window.location.href = '/';
         }
       } catch (e) {}
@@ -102,37 +148,96 @@ function renderOAuthCallbackHtml(
 </html>`;
 }
 
-async function startServer() {
+export async function createNexoraApp(options: { withVite?: boolean } = {}) {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  const isProd = process.env.NODE_ENV === 'production';
+
+  const rawTrustHops = process.env.TRUST_PROXY_HOPS?.trim();
+  const trustHops = rawTrustHops
+    ? Number(rawTrustHops)
+    : process.env.K_SERVICE
+      ? 1
+      : 0;
+  if (Number.isFinite(trustHops) && trustHops > 0) {
+    const maxHops = Math.min(5, Math.floor(trustHops));
+    app.set('trust proxy', (addr: string, hopIndex: number) => {
+      if (hopIndex >= maxHops) return false;
+      const clean = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+      return (
+        clean === '127.0.0.1' ||
+        clean === '::1' ||
+        clean.startsWith('10.') ||
+        clean.startsWith('192.168.') ||
+        clean.startsWith('169.254.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(clean) ||
+        /^f[cd][0-9a-f]{2}:/i.test(clean)
+      );
+    });
+  } else {
+    app.set('trust proxy', false);
+  }
+  app.disable('x-powered-by');
+
+  app.use(
+    helmet({
+      xFrameOptions: false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+      strictTransportSecurity: isProd
+        ? { maxAge: 31536000, includeSubDomains: true }
+        : false,
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          baseUri: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'self'", 'https://aistudio.google.com', 'https://*.google.com'],
+          scriptSrc: [
+            "'self'",
+            "'unsafe-inline'",
+            'https://apis.google.com',
+            'https://www.google.com',
+            'https://www.gstatic.com',
+          ],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+          connectSrc: [
+            "'self'",
+            'https://*.googleapis.com',
+            'https://*.firebaseio.com',
+            'https://*.firebaseapp.com',
+            'https://identitytoolkit.googleapis.com',
+            'https://securetoken.googleapis.com',
+            'https://firebaseappcheck.googleapis.com',
+            'https://www.google.com',
+            'ws:',
+            'wss:',
+          ],
+          frameSrc: [
+            "'self'",
+            'https://*.firebaseapp.com',
+            'https://accounts.google.com',
+            'https://www.google.com',
+          ],
+        },
+      },
+    })
+  );
+
+  app.use(['/api', '/auth'], (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
+
+  app.use(express.json({ limit: '512kb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'NEXORA DIGITAL LAB', timestamp: nowIso() });
   });
-
-  const publicInquiryHits = new Map<string, number[]>();
-  const recentLeadAlerts = new Map<string, number>();
-
-  function isPublicInquiryRateLimited(ip: string): boolean {
-    const now = Date.now();
-    const windowMs = 60_000;
-    const maxRequests = 5;
-    if (publicInquiryHits.size > 500) {
-      for (const [k, stamps] of publicInquiryHits.entries()) {
-        const fresh = stamps.filter((t) => now - t < windowMs);
-        if (fresh.length === 0) publicInquiryHits.delete(k);
-        else publicInquiryHits.set(k, fresh);
-      }
-    }
-    const existing = (publicInquiryHits.get(ip) || []).filter((t) => now - t < windowMs);
-    if (existing.length >= maxRequests) {
-      publicInquiryHits.set(ip, existing);
-      return true;
-    }
-    existing.push(now);
-    publicInquiryHits.set(ip, existing);
-    return false;
-  }
 
   // Secure public inquiry notification hook (keeps Telegram bot token & admin chat ID server-side)
   app.post(['/api/public/notify-lead', '/api/public/inquiries'], async (req, res) => {
@@ -141,17 +246,43 @@ async function startServer() {
       return;
     }
 
-    const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : '') ||
-      req.ip ||
-      req.socket.remoteAddress ||
-      'unknown';
+    const appCheckResult = await verifyOptionalAppCheck(req);
+    if (!appCheckResult.ok) {
+      res.status(401).json({ error: appCheckResult.error || 'Помилка перевірки клієнта.' });
+      return;
+    }
 
-    if (isPublicInquiryRateLimited(clientIp)) {
+    // Invisible honeypot & automated bot speed guard
+    const honeypot = sanitizeText(req.body._hp ?? req.body.websiteUrl, 120);
+    if (honeypot) {
+      res.status(400).json({ error: 'Запит відхилено перевіркою захисту від спаму.' });
+      return;
+    }
+    if (req.body.submittedAfterMs !== undefined) {
+      const elapsed = Number(req.body.submittedAfterMs);
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 350) {
+        res.status(429).json({
+          error: 'Будь ласка, перевірте введені дані та спробуйте надіслати заявку через секунду.',
+        });
+        return;
+      }
+    }
+
+    const clientIp = normalizeClientIp(req);
+    const minuteRl = consumeRateLimit(`public_inq_min:${clientIp}`, 5, 60_000);
+    if (!minuteRl.allowed) {
+      res.setHeader('Retry-After', String(minuteRl.retryAfterSec));
       res.status(429).json({
         error: 'Забагато запитів з вашої адреси. Будь ласка, спробуйте через хвилину.',
+      });
+      return;
+    }
+
+    const hourRl = consumeRateLimit(`public_inq_hour:${clientIp}`, 20, 3_600_000);
+    if (!hourRl.allowed) {
+      res.setHeader('Retry-After', String(hourRl.retryAfterSec));
+      res.status(429).json({
+        error: 'Перевищено годинний ліміт заявок з вашої адреси. Спробуйте пізніше.',
       });
       return;
     }
@@ -161,27 +292,48 @@ async function startServer() {
     const contactInfo = sanitizeText(req.body.contactInfo, 180);
     const needs = sanitizeText(req.body.needs, 600);
     const serviceName = sanitizeText(req.body.serviceName, 140) || 'Послуга NEXORA';
-    const budgetUah = sanitizePositiveInt(req.body.budgetUah, 0);
+    const budgetUah = sanitizePositiveInt(req.body.budgetUah, 0, 100_000_000);
     const rawLeadId = sanitizeText(req.body.leadId, 64);
     const leadId = /^[a-zA-Z0-9_-]{4,64}$/.test(rawLeadId) ? rawLeadId : '';
     const utmSource = sanitizeText(req.body.utmSource, 80);
     const utmCampaign = sanitizeText(req.body.utmCampaign, 80);
 
-    if (!companyName || contactInfo.length < 3) {
+    if (!companyName || !isPlausibleContactInfo(contactInfo)) {
       res.status(400).json({ error: 'Вкажіть назву компанії/ім’я та коректний контакт.' });
       return;
     }
 
-    const now = Date.now();
+    const contactHash = crypto
+      .createHash('sha256')
+      .update(contactInfo.toLowerCase())
+      .digest('hex')
+      .slice(0, 20);
+    const contactRl = consumeRateLimit(`public_inq_contact:${contactHash}`, 4, 600_000);
+    if (!contactRl.allowed) {
+      res.status(429).json({
+        error: 'Для цього контакту вже зафіксовано кілька заявок. Очікуйте на відповідь менеджера.',
+      });
+      return;
+    }
+
     if (leadId) {
-      for (const [k, ts] of recentLeadAlerts.entries()) {
-        if (now - ts > 60_000) recentLeadAlerts.delete(k);
-      }
-      if (recentLeadAlerts.has(leadId)) {
+      const freshId = registerDeduplication(`lead:${leadId}`, 60_000);
+      if (!freshId) {
         res.json({ ok: true, sent: false, deduplicated: true });
         return;
       }
-      recentLeadAlerts.set(leadId, now);
+    }
+
+    const fingerprintHash = crypto
+      .createHash('sha256')
+      .update(
+        `${companyName.toLowerCase()}|${contactInfo.toLowerCase()}|${needs.toLowerCase().slice(0, 160)}`
+      )
+      .digest('hex');
+    const freshFingerprint = registerDeduplication(`fp:${fingerprintHash}`, 5 * 60_000);
+    if (!freshFingerprint) {
+      res.json({ ok: true, sent: false, deduplicated: true });
+      return;
     }
 
     const promoLine =
@@ -247,7 +399,7 @@ async function startServer() {
       });
     } catch (err) {
       const msg = formatGeminiError(err);
-      console.error('[prospects/search]', msg);
+      safeLogError('prospects/search', msg);
       res.status(502).json({ error: msg });
     }
   });
@@ -310,7 +462,7 @@ async function startServer() {
       res.json(output);
     } catch (err) {
       const message = formatGeminiError(err);
-      console.error('[ai/sales-agent]', message);
+      safeLogError('ai/sales-agent', message);
       res.status(502).json({ error: message });
     }
   });
@@ -341,8 +493,6 @@ async function startServer() {
       }
     }
 
-    // Оскільки Telegram/Instagram API забороняють ботам писати першими за @username чи телефоном,
-    // надсилаємо готовий текст + контакт клієнта у ваш Telegram для пересилки в 1 дотик.
     const adminForwardText = [
       `📤 Готова пропозиція для: ${companyName}`,
       `Контакт клієнта: ${contactInfo || 'не вказано'}`,
@@ -391,7 +541,7 @@ async function startServer() {
       res.json(pack);
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Помилка AI Content Studio.',
+        error: redactSecrets(err instanceof Error ? err.message : 'Помилка AI Content Studio.'),
       });
     }
   });
@@ -412,13 +562,13 @@ async function startServer() {
       res.json({ answer });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Помилка NEXORA AI.',
+        error: redactSecrets(err instanceof Error ? err.message : 'Помилка NEXORA AI.'),
       });
     }
   });
 
   // --- Integrations & Telegram Notifications ---
-  app.get('/api/integrations', (_req, res) => {
+  app.get(['/api/integrations', '/api/integrations/status'], (_req, res) => {
     res.json(getIntegrationsStatus());
   });
 
@@ -483,13 +633,17 @@ async function startServer() {
 
   // --- Instagram / Meta Graph & Marketing API ---
   app.get('/api/integrations/meta/oauth-url', (req, res) => {
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const result = socialOAuthService.buildAuthorizationUrl('meta', originHeader);
+    const requestedOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const result = socialOAuthService.buildAuthorizationUrl('meta', {
+      initiatorUid: req.adminUser?.uid || '',
+      requestedOrigin,
+      requestHostOrigin: getRequestHostOrigin(req),
+    });
     if (!result.ok || !result.url) {
       res.status(400).json({ error: result.error || 'Не вдалося сформувати Meta OAuth2 URL.' });
       return;
     }
-    res.json({ url: result.url, redirectUri: result.redirectUri });
+    res.json({ url: result.url, redirectUri: result.redirectUri, targetOrigin: result.targetOrigin });
   });
 
   app.post('/api/integrations/instagram', async (req, res) => {
@@ -531,13 +685,17 @@ async function startServer() {
 
   // --- TikTok Business & Content API ---
   app.get('/api/integrations/tiktok/oauth-url', (req, res) => {
-    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const result = socialOAuthService.buildAuthorizationUrl('tiktok', originHeader);
+    const requestedOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const result = socialOAuthService.buildAuthorizationUrl('tiktok', {
+      initiatorUid: req.adminUser?.uid || '',
+      requestedOrigin,
+      requestHostOrigin: getRequestHostOrigin(req),
+    });
     if (!result.ok || !result.url) {
       res.status(400).json({ error: result.error || 'Не вдалося сформувати TikTok OAuth2 URL.' });
       return;
     }
-    res.json({ url: result.url, redirectUri: result.redirectUri });
+    res.json({ url: result.url, redirectUri: result.redirectUri, targetOrigin: result.targetOrigin });
   });
 
   app.post('/api/integrations/tiktok/refresh', async (_req, res) => {
@@ -735,17 +893,106 @@ async function startServer() {
     res.json(getBotHunterStatus());
   });
 
-  // --- Public OAuth Callback Routes (Popup postMessage handlers) ---
+  // --- OAuth First-Party Start & Callback Routes ---
+  app.get('/auth/meta/start', (req, res) => {
+    const ticket = sanitizeText(req.query.ticket, 200);
+    const redeemed = socialOAuthService.redeemStartTicket('meta', ticket);
+    const fallbackTargetOrigin = socialOAuthService.resolveTargetOrigin(
+      undefined,
+      getRequestHostOrigin(req)
+    );
+    if (!redeemed.ok || !redeemed.authUrl || !redeemed.bindNonce) {
+      res
+        .status(400)
+        .send(
+          renderOAuthCallbackHtml(
+            'instagram',
+            false,
+            redeemed.error || 'Недійсний старт OAuth2 для Meta.',
+            fallbackTargetOrigin
+          )
+        );
+      return;
+    }
+    res.cookie(OAUTH_BIND_COOKIE, redeemed.bindNonce, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      path: '/auth',
+      maxAge: 10 * 60 * 1000,
+    });
+    res.redirect(302, redeemed.authUrl);
+  });
+
+  app.get('/auth/tiktok/start', (req, res) => {
+    const ticket = sanitizeText(req.query.ticket, 200);
+    const redeemed = socialOAuthService.redeemStartTicket('tiktok', ticket);
+    const fallbackTargetOrigin = socialOAuthService.resolveTargetOrigin(
+      undefined,
+      getRequestHostOrigin(req)
+    );
+    if (!redeemed.ok || !redeemed.authUrl || !redeemed.bindNonce) {
+      res
+        .status(400)
+        .send(
+          renderOAuthCallbackHtml(
+            'tiktok',
+            false,
+            redeemed.error || 'Недійсний старт OAuth2 для TikTok.',
+            fallbackTargetOrigin
+          )
+        );
+      return;
+    }
+    res.cookie(OAUTH_BIND_COOKIE, redeemed.bindNonce, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      path: '/auth',
+      maxAge: 10 * 60 * 1000,
+    });
+    res.redirect(302, redeemed.authUrl);
+  });
+
   app.get(['/auth/meta/callback', '/auth/meta/callback/'], async (req, res) => {
     const code = sanitizeText(req.query.code, 1000);
     const state = sanitizeText(req.query.state, 128);
+    const cookies = parseCookies(req);
+    const bindNonce = cookies[OAUTH_BIND_COOKIE];
+    const requestHostOrigin = getRequestHostOrigin(req);
+    const fallbackTargetOrigin = socialOAuthService.resolveTargetOrigin(undefined, requestHostOrigin);
+
+    res.clearCookie(OAUTH_BIND_COOKIE, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      path: '/auth',
+    });
+
     if (!code || !state) {
       res
         .status(400)
-        .send(renderOAuthCallbackHtml('instagram', false, 'Авторизацію Meta скасовано або не передано код.'));
+        .send(
+          renderOAuthCallbackHtml(
+            'instagram',
+            false,
+            'Авторизацію Meta скасовано або не передано код.',
+            fallbackTargetOrigin
+          )
+        );
       return;
     }
-    const result = await socialOAuthService.exchangeCallbackCode('meta', code, state);
+    const result = await socialOAuthService.exchangeCallbackCode(
+      'meta',
+      code,
+      state,
+      bindNonce,
+      requestHostOrigin
+    );
+    const targetOrigin = socialOAuthService.resolveTargetOrigin(
+      result.targetOrigin,
+      requestHostOrigin
+    );
     if (!result.ok) {
       res
         .status(400)
@@ -753,26 +1000,61 @@ async function startServer() {
           renderOAuthCallbackHtml(
             'instagram',
             false,
-            result.error || 'Не вдалося завершити підключення Instagram / Meta.'
+            result.error || 'Не вдалося завершити підключення Instagram / Meta.',
+            targetOrigin
           )
         );
       return;
     }
     res.send(
-      renderOAuthCallbackHtml('instagram', true, 'Instagram / Meta успішно підключено до NEXORA!')
+      renderOAuthCallbackHtml(
+        'instagram',
+        true,
+        'Instagram / Meta успішно підключено до NEXORA!',
+        targetOrigin
+      )
     );
   });
 
   app.get(['/auth/tiktok/callback', '/auth/tiktok/callback/'], async (req, res) => {
     const code = sanitizeText(req.query.code, 1000);
     const state = sanitizeText(req.query.state, 128);
+    const cookies = parseCookies(req);
+    const bindNonce = cookies[OAUTH_BIND_COOKIE];
+    const requestHostOrigin = getRequestHostOrigin(req);
+    const fallbackTargetOrigin = socialOAuthService.resolveTargetOrigin(undefined, requestHostOrigin);
+
+    res.clearCookie(OAUTH_BIND_COOKIE, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isHttpsRequest(req),
+      path: '/auth',
+    });
+
     if (!code || !state) {
       res
         .status(400)
-        .send(renderOAuthCallbackHtml('tiktok', false, 'Авторизацію TikTok скасовано або не передано код.'));
+        .send(
+          renderOAuthCallbackHtml(
+            'tiktok',
+            false,
+            'Авторизацію TikTok скасовано або не передано код.',
+            fallbackTargetOrigin
+          )
+        );
       return;
     }
-    const result = await socialOAuthService.exchangeCallbackCode('tiktok', code, state);
+    const result = await socialOAuthService.exchangeCallbackCode(
+      'tiktok',
+      code,
+      state,
+      bindNonce,
+      requestHostOrigin
+    );
+    const targetOrigin = socialOAuthService.resolveTargetOrigin(
+      result.targetOrigin,
+      requestHostOrigin
+    );
     if (!result.ok) {
       res
         .status(400)
@@ -780,34 +1062,54 @@ async function startServer() {
           renderOAuthCallbackHtml(
             'tiktok',
             false,
-            result.error || 'Не вдалося завершити підключення TikTok.'
+            result.error || 'Не вдалося завершити підключення TikTok.',
+            targetOrigin
           )
         );
       return;
     }
-    res.send(renderOAuthCallbackHtml('tiktok', true, 'TikTok успішно підключено до NEXORA!'));
+    res.send(
+      renderOAuthCallbackHtml(
+        'tiktok',
+        true,
+        'TikTok успішно підключено до NEXORA!',
+        targetOrigin
+      )
+    );
   });
 
   // --- Vite Dev / Static Production Setup ---
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  if (options.withVite !== false) {
+    if (!isProd) {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NEXORA DIGITAL LAB server running on http://0.0.0.0:${PORT}`);
-    startBillboardScheduler();
-    startBotHunterScheduler();
-  });
+  return app;
 }
 
-startServer();
+const isEntrypoint =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+
+if (isEntrypoint) {
+  createNexoraApp({ withVite: true }).then((app) => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`NEXORA DIGITAL LAB server running on http://0.0.0.0:${PORT}`);
+      startBillboardScheduler();
+      startBotHunterScheduler();
+    });
+  });
+}
