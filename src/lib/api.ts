@@ -23,24 +23,33 @@ export function setTokenProvider(
   tokenProvider = provider;
 }
 
+export function isPublicApiPath(path: string): boolean {
+  const normalized = path.split('?')[0];
+  return normalized === '/api/health' || normalized.startsWith('/api/public/');
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
     method?: string;
     body?: unknown;
     token?: string | null;
+    public?: boolean;
   } = {}
 ): Promise<T> {
-  const isProtectedRequest = Boolean(options.token);
+  const isProtectedRequest = options.public !== true && !isPublicApiPath(path);
 
   async function resolveToken(forceRefresh: boolean): Promise<{
     token: string | null;
     refreshFailed?: boolean;
     sessionMissing?: boolean;
   }> {
-    let activeToken: string | null = options.token ?? null;
-    if (!isProtectedRequest || !tokenProvider) {
-      return { token: activeToken };
+    const fallbackToken: string | null = options.token || null;
+    if (!isProtectedRequest) {
+      return { token: null };
+    }
+    if (!tokenProvider) {
+      return { token: fallbackToken };
     }
     try {
       const fresh = await tokenProvider(forceRefresh);
@@ -48,12 +57,12 @@ export async function apiRequest<T>(
         return { token: fresh };
       }
       return {
-        token: forceRefresh ? null : activeToken,
+        token: forceRefresh ? null : fallbackToken,
         sessionMissing: forceRefresh,
       };
     } catch {
       return {
-        token: forceRefresh ? null : activeToken,
+        token: forceRefresh ? null : fallbackToken,
         refreshFailed: forceRefresh,
       };
     }
@@ -63,7 +72,7 @@ export async function apiRequest<T>(
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (activeToken) {
+    if (isProtectedRequest && activeToken) {
       headers['Authorization'] = `Bearer ${activeToken}`;
     }
 
@@ -90,9 +99,15 @@ export async function apiRequest<T>(
       );
     }
     if (refreshed.sessionMissing || !refreshed.token) {
-      const msg = 'Сесію Google завершено. Увійдіть повторно.';
+      const msg = usedToken
+        ? 'Сесію Google завершено. Увійдіть повторно.'
+        : 'Необхідна авторизація в NEXORA OS. Увійдіть через Google.';
       unauthorizedHandler?.(msg);
-      throw new ApiRequestError(msg, 401, 'AUTH_SESSION_ENDED');
+      throw new ApiRequestError(
+        msg,
+        401,
+        usedToken ? 'AUTH_SESSION_ENDED' : 'AUTH_MISSING_TOKEN'
+      );
     }
     usedToken = refreshed.token;
     res = await sendWithToken(usedToken);
@@ -107,7 +122,7 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     const errObj = data as { error?: string; code?: string };
-    if (res.status === 401 && usedToken && unauthorizedHandler) {
+    if (res.status === 401 && isProtectedRequest && unauthorizedHandler) {
       unauthorizedHandler(
         errObj?.error || 'Сесія недійсна або завершена. Увійдіть через Google повторно.'
       );

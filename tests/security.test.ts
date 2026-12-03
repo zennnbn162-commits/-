@@ -786,9 +786,190 @@ test('Client apiRequest refreshes Firebase ID token once on 401, avoids retry lo
     assert.equal(fetchCalls, 1);
     assert.equal(refreshCalls, 0);
     assert.equal(unauthorizedCalled, 0);
+
+    // 12. Protected /api/integrations* calls WITHOUT options.token auto-resolve via tokenProvider(false) and retry once on 401
+    fetchCalls = 0;
+    refreshCalls = 0;
+    unauthorizedCalled = 0;
+    let providerCalls = 0;
+    currentToken = 'stale-auto-token';
+
+    apiMod.setTokenProvider(async (forceRefresh = false) => {
+      providerCalls++;
+      if (forceRefresh) {
+        refreshCalls++;
+        currentToken = 'fresh-auto-token';
+      }
+      return currentToken;
+    });
+
+    const seenPaths: string[] = [];
+    const seenAuths: Array<string | undefined> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      fetchCalls++;
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const authHeader = (init?.headers as Record<string, string>)?.['Authorization'];
+      seenPaths.push(urlStr);
+      seenAuths.push(authHeader);
+
+      if (urlStr === '/api/public/notify-lead') {
+        assert.equal(authHeader, undefined);
+        return new Response(JSON.stringify({ ok: true, sent: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr === '/api/integrations/marketing-analytics' && authHeader === 'Bearer stale-auto-token') {
+        return new Response(JSON.stringify({ error: 'Token expired', code: 'AUTH_TOKEN_EXPIRED' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (authHeader === 'Bearer fresh-auto-token' || authHeader === 'Bearer stale-auto-token') {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+    }) as typeof fetch;
+
+    await apiMod.apiRequest('/api/integrations'); // options.token omitted
+    await apiMod.apiRequest('/api/integrations/status', { token: '' }); // empty string token
+    await apiMod.apiRequest('/api/integrations/marketing-analytics'); // triggers 401 -> single refresh -> 200
+    assert.equal(refreshCalls, 1);
+    assert.equal(unauthorizedCalled, 0);
+    assert.deepEqual(seenAuths.slice(0, 4), [
+      'Bearer stale-auto-token',
+      'Bearer stale-auto-token',
+      'Bearer stale-auto-token',
+      'Bearer fresh-auto-token',
+    ]);
+
+    // Public route does not query tokenProvider or send Authorization
+    const providerBeforePublic = providerCalls;
+    await apiMod.apiRequest('/api/public/notify-lead', {
+      method: 'POST',
+      body: { companyName: 'Test', contactInfo: '+380671234567' },
+    });
+    assert.equal(providerCalls, providerBeforePublic);
+    assert.equal(seenPaths.at(-1), '/api/public/notify-lead');
+    assert.equal(seenAuths.at(-1), undefined);
   } finally {
     apiMod.setTokenProvider(null);
     apiMod.setUnauthorizedHandler(null);
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('Integrations endpoints protect all routes with Firebase auth and never mask Telegram 401 as NEXORA Auth 401', async () => {
+  const projectInfo = securityMod.getFirebaseProjectInfo();
+  const mockVerifier = {
+    async verifyIdToken(token: string) {
+      if (token === 'admin-valid-token') {
+        return {
+          uid: 'admin-uid-int',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: true,
+          aud: projectInfo.projectId,
+          iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        };
+      }
+      throw Object.assign(new Error('Invalid token'), { code: 'auth/argument-error' });
+    },
+  };
+
+  const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevTgChat = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  process.env.TELEGRAM_BOT_TOKEN = '123456:FakeRejectedBotToken';
+  process.env.TELEGRAM_ADMIN_CHAT_ID = '8873150893';
+  const originalFetch = globalThis.fetch;
+
+  const authedApp = await serverMod.createNexoraApp({
+    withVite: false,
+    firebaseVerifier: mockVerifier,
+  });
+  let testServer: http.Server | null = null;
+  try {
+    const testBaseUrl = await new Promise<string>((resolve) => {
+      testServer = authedApp.listen(0, '127.0.0.1', () => {
+        const addr = testServer!.address() as AddressInfo;
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    // All protected integration routes must reject unauthenticated requests with 401 AUTH_MISSING_TOKEN
+    for (const [method, endpoint] of [
+      ['GET', '/api/integrations'],
+      ['GET', '/api/integrations/status'],
+      ['GET', '/api/integrations/marketing-analytics'],
+      ['POST', '/api/integrations/telegram/test'],
+      ['POST', '/api/integrations/instagram/test'],
+      ['POST', '/api/integrations/tiktok/test'],
+      ['POST', '/api/integrations/marketing/publish'],
+    ] as const) {
+      const r = await fetch(`${testBaseUrl}${endpoint}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: method === 'POST' ? '{}' : undefined,
+      });
+      assert.equal(r.status, 401, `Expected 401 on ${method} ${endpoint}`);
+      const j = (await r.json()) as { code?: string };
+      assert.equal(j.code, 'AUTH_MISSING_TOKEN');
+    }
+
+    // Valid admin token reaches /api/integrations and /api/integrations/status with 200
+    const listRes = await fetch(`${testBaseUrl}/api/integrations`, {
+      headers: { Authorization: 'Bearer admin-valid-token' },
+    });
+    assert.equal(listRes.status, 200);
+    const statusRes = await fetch(`${testBaseUrl}/api/integrations/status`, {
+      headers: { Authorization: 'Bearer admin-valid-token' },
+    });
+    assert.equal(statusRes.status, 200);
+
+    // Mock upstream Telegram API returning 401 Unauthorized: backend MUST return 400 + clear Telegram message (never HTTP 401 or bare "Unauthorized")
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.telegram.org/')) {
+        return new Response(JSON.stringify({ ok: false, error_code: 401, description: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const tgTestRes = await fetch(`${testBaseUrl}/api/integrations/telegram/test`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-valid-token' },
+    });
+    assert.equal(tgTestRes.status, 400);
+    const tgTestJson = (await tgTestRes.json()) as { error?: string; externalProvider?: string };
+    assert.equal(tgTestJson.externalProvider, 'telegram');
+    assert.notEqual(tgTestJson.error, 'Unauthorized');
+    assert.match(tgTestJson.error || '', /Telegram Bot API/);
+
+    const tgSaveRes = await fetch(`${testBaseUrl}/api/integrations/telegram`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ bot_token: '999999:InvalidTokenTest' }),
+    });
+    assert.equal(tgSaveRes.status, 400);
+    const tgSaveJson = (await tgSaveRes.json()) as { error?: string; externalProvider?: string };
+    assert.equal(tgSaveJson.externalProvider, 'telegram');
+    assert.match(tgSaveJson.error || '', /Telegram Bot API/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    if (prevTgChat === undefined) delete process.env.TELEGRAM_ADMIN_CHAT_ID;
+    else process.env.TELEGRAM_ADMIN_CHAT_ID = prevTgChat;
+    if (testServer) {
+      await new Promise<void>((resolve) => testServer!.close(() => resolve()));
+    }
   }
 });

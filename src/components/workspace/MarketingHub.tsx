@@ -24,7 +24,7 @@ import {
   Video,
   Workflow,
 } from 'lucide-react';
-import { formatDateTime, formatShortDate, formatUah } from '../../lib/api';
+import { ApiRequestError, formatDateTime, formatShortDate, formatUah } from '../../lib/api';
 import { marketingOAuthClient } from '../../services/marketingOAuthClient';
 import {
   createContentItem,
@@ -153,6 +153,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
         const liveStats = await marketingOAuthClient.getMarketingAnalytics(token);
         setAnalytics(liveStats);
       }
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не вдалося завантажити дані Marketing Hub.');
     } finally {
@@ -278,8 +279,12 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       await marketingOAuthClient.startOAuth2Popup(provider, token);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не вдалося відкрити OAuth2-авторизацію.');
-      if (provider === 'meta') setShowMetaHelp(true);
-      else setShowTikTokHelp(true);
+      const isAuthErr =
+        err instanceof ApiRequestError && (err.status === 401 || err.status === 403 || err.status === 503);
+      if (!isAuthErr) {
+        if (provider === 'meta') setShowMetaHelp(true);
+        else setShowTikTokHelp(true);
+      }
     } finally {
       setBusySocial(null);
     }

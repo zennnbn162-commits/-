@@ -13,7 +13,7 @@ import {
   Trash2,
   Unplug,
 } from 'lucide-react';
-import { apiRequest, formatUah } from '../../lib/api';
+import { ApiRequestError, apiRequest, formatUah } from '../../lib/api';
 import { marketingOAuthClient } from '../../services/marketingOAuthClient';
 import {
   confirmAdCampaignBudget,
@@ -71,6 +71,7 @@ export function AdsMarketingView({ token }: AdsMarketingViewProps) {
       ]);
       setCampaigns(campaignList);
       setIntegrations(intStatus);
+      setError(null);
       if (intStatus?.telegram?.chatId) {
         setTgChatId(intStatus.telegram.chatId);
       }
@@ -162,8 +163,12 @@ export function AdsMarketingView({ token }: AdsMarketingViewProps) {
       await marketingOAuthClient.startOAuth2Popup(provider, token);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не вдалося відкрити OAuth2-авторизацію.');
-      if (provider === 'meta') setShowMetaHelp(true);
-      else setShowTikTokHelp(true);
+      const isAuthErr =
+        err instanceof ApiRequestError && (err.status === 401 || err.status === 403 || err.status === 503);
+      if (!isAuthErr) {
+        if (provider === 'meta') setShowMetaHelp(true);
+        else setShowTikTokHelp(true);
+      }
     } finally {
       setBusySocial(null);
     }

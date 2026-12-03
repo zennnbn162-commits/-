@@ -521,7 +521,10 @@ export async function createNexoraApp(
     }
     const check = await verifyTelegramBot(tokenInput);
     if (!check.ok) {
-      res.status(400).json({ error: check.error || 'Невалідний токен Telegram.' });
+      res.status(400).json({
+        error: check.error || 'Невалідний токен Telegram.',
+        externalProvider: 'telegram',
+      });
       return;
     }
     res.json(check);
@@ -583,7 +586,10 @@ export async function createNexoraApp(
     if (token) {
       const check = await verifyTelegramBot(token);
       if (!check.ok) {
-        res.status(400).json({ error: check.error || 'Невалідний Telegram Bot Token.' });
+        res.status(400).json({
+          error: check.error || 'Невалідний Telegram Bot Token.',
+          externalProvider: 'telegram',
+        });
         return;
       }
       setSetting('telegram_bot_token_enc', encryptSecret(token));
@@ -595,6 +601,7 @@ export async function createNexoraApp(
       if (botId && chatId === botId) {
         res.status(400).json({
           error: `ID ${chatId} належить самому боту. Вкажіть ваш особистий Telegram ID або ID групи/каналу.`,
+          externalProvider: 'telegram',
         });
         return;
       }
@@ -608,7 +615,10 @@ export async function createNexoraApp(
     const token = sanitizeText(req.body?.bot_token, 200);
     const result = await detectTelegramChats(token || undefined);
     if (!result.ok) {
-      res.status(400).json({ error: result.error || 'Не вдалося знайти чати.' });
+      res.status(400).json({
+        error: result.error || 'Не вдалося знайти чати.',
+        externalProvider: 'telegram',
+      });
       return;
     }
     res.json({ chats: result.chats });
@@ -619,7 +629,10 @@ export async function createNexoraApp(
       'NEXORA DIGITAL LAB: тестове сповіщення інтеграції Telegram успішно надіслано.'
     );
     if (!result.sent) {
-      res.status(400).json({ error: result.reason || 'Не вдалося надіслати сповіщення.' });
+      res.status(400).json({
+        error: result.reason || 'Не вдалося надіслати сповіщення.',
+        externalProvider: 'telegram',
+      });
       return;
     }
     res.json({ ok: true });
@@ -644,7 +657,10 @@ export async function createNexoraApp(
       requestHostOrigin: getRequestHostOrigin(req),
     });
     if (!result.ok || !result.url) {
-      res.status(400).json({ error: result.error || 'Не вдалося сформувати Meta OAuth2 URL.' });
+      res.status(400).json({
+        error: result.error || 'Не вдалося сформувати Meta OAuth2 URL.',
+        externalProvider: 'meta',
+      });
       return;
     }
     res.json({ url: result.url, redirectUri: result.redirectUri, targetOrigin: result.targetOrigin });
@@ -653,12 +669,18 @@ export async function createNexoraApp(
   app.post('/api/integrations/instagram', async (req, res) => {
     const accessToken = sanitizeText(req.body?.access_token, 800);
     if (!accessToken) {
-      res.status(400).json({ error: 'Вставте дійсний Meta / Instagram Access Token.' });
+      res.status(400).json({
+        error: 'Вставте дійсний Meta / Instagram Access Token.',
+        externalProvider: 'meta',
+      });
       return;
     }
     const check = await verifyMetaToken(accessToken);
     if (!check.ok) {
-      res.status(400).json({ error: check.error || 'Невалідний токен Meta Graph API.' });
+      res.status(400).json({
+        error: check.error || 'Невалідний токен Meta Graph API.',
+        externalProvider: 'meta',
+      });
       return;
     }
     saveMetaToken(accessToken, check.accountLabel || 'Instagram / Meta API');
@@ -668,12 +690,18 @@ export async function createNexoraApp(
   app.post('/api/integrations/instagram/test', async (_req, res) => {
     const cfg = resolveMetaConfig();
     if (!cfg.token) {
-      res.status(400).json({ error: 'Instagram / Meta токен ще не підключено.' });
+      res.status(400).json({
+        error: 'Instagram / Meta токен ще не підключено.',
+        externalProvider: 'meta',
+      });
       return;
     }
     const check = await verifyMetaToken(cfg.token);
     if (!check.ok) {
-      res.status(400).json({ error: check.error || 'Помилка перевірки Meta токена.' });
+      res.status(400).json({
+        error: check.error || 'Помилка перевірки Meta токена.',
+        externalProvider: 'meta',
+      });
       return;
     }
     if (check.accountLabel) {
@@ -696,7 +724,10 @@ export async function createNexoraApp(
       requestHostOrigin: getRequestHostOrigin(req),
     });
     if (!result.ok || !result.url) {
-      res.status(400).json({ error: result.error || 'Не вдалося сформувати TikTok OAuth2 URL.' });
+      res.status(400).json({
+        error: result.error || 'Не вдалося сформувати TikTok OAuth2 URL.',
+        externalProvider: 'tiktok',
+      });
       return;
     }
     res.json({ url: result.url, redirectUri: result.redirectUri, targetOrigin: result.targetOrigin });
@@ -705,7 +736,10 @@ export async function createNexoraApp(
   app.post('/api/integrations/tiktok/refresh', async (_req, res) => {
     const result = await socialOAuthService.refreshTikTokAccessToken();
     if (!result.ok) {
-      res.status(400).json({ error: result.error || 'Не вдалося оновити TikTok токен.' });
+      res.status(400).json({
+        error: result.error || 'Не вдалося оновити TikTok токен.',
+        externalProvider: 'tiktok',
+      });
       return;
     }
     res.json({
@@ -719,12 +753,18 @@ export async function createNexoraApp(
   app.post('/api/integrations/tiktok', async (req, res) => {
     const accessToken = sanitizeText(req.body?.access_token, 800);
     if (!accessToken) {
-      res.status(400).json({ error: 'Вставте дійсний TikTok Access Token.' });
+      res.status(400).json({
+        error: 'Вставте дійсний TikTok Access Token.',
+        externalProvider: 'tiktok',
+      });
       return;
     }
     const check = await verifyTikTokToken(accessToken);
     if (!check.ok) {
-      res.status(400).json({ error: check.error || 'Невалідний токен TikTok API.' });
+      res.status(400).json({
+        error: check.error || 'Невалідний токен TikTok API.',
+        externalProvider: 'tiktok',
+      });
       return;
     }
     saveTikTokToken(accessToken, check.accountLabel || 'TikTok API');
@@ -734,12 +774,18 @@ export async function createNexoraApp(
   app.post('/api/integrations/tiktok/test', async (_req, res) => {
     const cfg = resolveTikTokConfig();
     if (!cfg.token) {
-      res.status(400).json({ error: 'TikTok токен ще не підключено.' });
+      res.status(400).json({
+        error: 'TikTok токен ще не підключено.',
+        externalProvider: 'tiktok',
+      });
       return;
     }
     const check = await verifyTikTokToken(cfg.token);
     if (!check.ok) {
-      res.status(400).json({ error: check.error || 'Помилка перевірки TikTok токена.' });
+      res.status(400).json({
+        error: check.error || 'Помилка перевірки TikTok токена.',
+        externalProvider: 'tiktok',
+      });
       return;
     }
     if (check.accountLabel) {

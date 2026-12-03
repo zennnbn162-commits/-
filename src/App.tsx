@@ -32,7 +32,7 @@ export default function App() {
       if (!current) return null;
       const freshToken = await current.getIdToken(forceRefresh);
       if (freshToken) {
-        setToken(freshToken);
+        setToken((prev) => (prev === freshToken ? prev : freshToken));
       }
       return freshToken;
     });

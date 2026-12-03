@@ -22,6 +22,45 @@ export interface SocialTokenConfig {
   source: 'env' | 'workspace' | 'none';
 }
 
+export function formatTelegramApiError(
+  httpStatus: number,
+  description: string | undefined,
+  fallback: string
+): string {
+  const cleanDesc = redactSecrets((description || '').trim());
+  if (httpStatus === 401 || /^unauthorized$/i.test(cleanDesc)) {
+    return 'Telegram Bot API відхилив токен бота (401 Unauthorized). Перевірте або перевипустіть токен у @BotFather та оновіть TELEGRAM_BOT_TOKEN.';
+  }
+  if (/chat not found/i.test(cleanDesc)) {
+    return 'Telegram Bot API: чат не знайдено (chat not found). Перевірте Chat ID або спочатку напишіть /start вашому боту.';
+  }
+  if (/bot was blocked/i.test(cleanDesc)) {
+    return 'Telegram Bot API: бот заблокований користувачем у цьому чаті.';
+  }
+  return cleanDesc ? `Telegram Bot API: ${cleanDesc}` : fallback;
+}
+
+export function formatExternalProviderError(
+  provider: 'Meta Graph API' | 'Instagram API' | 'TikTok API',
+  httpStatus: number,
+  message: string | undefined,
+  fallback: string
+): string {
+  const cleanMsg = redactSecrets((message || '').trim());
+  if (!cleanMsg) {
+    return httpStatus === 401
+      ? `${provider} відхилив токен доступу (401 Unauthorized).`
+      : fallback;
+  }
+  if (cleanMsg.startsWith(provider)) {
+    return cleanMsg;
+  }
+  if (/^unauthorized$/i.test(cleanMsg) || httpStatus === 401) {
+    return `${provider} відхилив токен доступу (${httpStatus || 401}: ${cleanMsg}).`;
+  }
+  return `${provider}: ${cleanMsg}`;
+}
+
 
 export function resolveTelegramConfig(): TelegramConfig {
   const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
@@ -131,7 +170,12 @@ async function fetchDirectInstagramAccount(token: string): Promise<{
     if (!res.ok || data.error || !igId) {
       return {
         ok: false,
-        error: data.error?.message || 'Instagram Graph API відхилив токен.',
+        error: formatExternalProviderError(
+          'Instagram API',
+          res.status,
+          data.error?.message,
+          'Instagram Graph API відхилив токен.'
+        ),
       };
     }
     return {
@@ -189,7 +233,12 @@ export async function verifyMetaToken(token: string): Promise<{
       }
       return {
         ok: false,
-        error: meData.error?.message || 'Meta Graph API відхилив токен доступу.',
+        error: formatExternalProviderError(
+          'Meta Graph API',
+          meRes.status,
+          meData.error?.message,
+          'Meta Graph API відхилив токен доступу.'
+        ),
       };
     }
 
@@ -488,7 +537,12 @@ export async function verifyTikTokToken(token: string): Promise<{
     }
     return {
       ok: false,
-      error: bizData.message || 'TikTok API відхилив токен. Перевірте права або термін дії.',
+      error: formatExternalProviderError(
+        'TikTok API',
+        bizRes.status,
+        bizData.message,
+        'TikTok API відхилив токен. Перевірте права або термін дії.'
+      ),
     };
   } catch (err) {
     return {
@@ -555,7 +609,14 @@ export async function verifyTelegramBot(token: string): Promise<{
       description?: string;
     };
     if (!res.ok || !data.ok || !data.result) {
-      return { ok: false, error: data.description || 'Не вдалося перевірити токен Telegram Bot API.' };
+      return {
+        ok: false,
+        error: formatTelegramApiError(
+          res.status,
+          data.description,
+          'Не вдалося перевірити токен Telegram Bot API.'
+        ),
+      };
     }
     return {
       ok: true,
@@ -621,7 +682,11 @@ export async function detectTelegramChats(overrideToken?: string): Promise<{
       return {
         ok: false,
         chats: [],
-        error: data.description || 'Не вдалося отримати оновлення від Telegram Bot API.',
+        error: formatTelegramApiError(
+          res.status,
+          data.description,
+          'Не вдалося отримати оновлення від Telegram Bot API.'
+        ),
       };
     }
 
@@ -702,7 +767,11 @@ export async function sendTelegramMessage(
     if (!res.ok || !data.ok) {
       return {
         sent: false,
-        reason: redactSecrets(data.description || 'Telegram API повернув помилку.'),
+        reason: formatTelegramApiError(
+          res.status,
+          data.description,
+          'Telegram API повернув помилку.'
+        ),
       };
     }
     return { sent: true };
@@ -775,7 +844,11 @@ export async function sendTelegramPhotoFile(
     if (!res.ok || !data.ok) {
       return {
         sent: false,
-        reason: redactSecrets(data.description || 'Telegram sendPhoto повернув помилку.'),
+        reason: formatTelegramApiError(
+          res.status,
+          data.description,
+          'Telegram sendPhoto повернув помилку.'
+        ),
       };
     }
     return { sent: true };

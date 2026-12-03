@@ -19,6 +19,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../firebase';
+import { ApiRequestError, apiRequest } from './api';
 import {
   DEFAULT_AUTOMATION_RULES,
   DEFAULT_SERVICES,
@@ -476,27 +477,35 @@ export async function triggerFirestoreAutomation(
         const needs = String(payload.needs || 'Запит з сайту');
         let sent = false;
         let reason = 'Telegram не налаштований';
-        if (token) {
-          try {
-            const res = await fetch('/api/integrations/telegram/notify', {
+        let authFailure: string | null = null;
+        try {
+          const data = await apiRequest<{ sent?: boolean; reason?: string }>(
+            '/api/integrations/telegram/notify',
+            {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({
+              token,
+              body: {
                 text: `NEXORA CRM — Нова заявка\nКомпанія: ${company}\nКонтакт: ${contact}\nЗапит: ${needs}`,
-              }),
-            });
-            const data = (await res.json()) as { sent?: boolean; reason?: string };
-            sent = Boolean(data.sent);
-            if (data.reason) reason = data.reason;
-          } catch {
-            // Keep graceful status
+              },
+            }
+          );
+          sent = Boolean(data.sent);
+          if (data.reason) reason = data.reason;
+        } catch (notifyErr) {
+          if (
+            notifyErr instanceof ApiRequestError &&
+            (notifyErr.status === 401 || notifyErr.status === 403)
+          ) {
+            authFailure = notifyErr.message;
+          } else if (notifyErr instanceof Error && notifyErr.message) {
+            reason = notifyErr.message;
           }
         }
         if (sent) {
           detail = `Сповіщення в Telegram доставлено для «${company}».`;
+        } else if (authFailure) {
+          status = 'Помилка авторизації';
+          detail = `Заявку «${company}» зафіксовано. Авторизація NEXORA OS: ${authFailure}`;
         } else {
           status = 'Виконано (без Telegram)';
           detail = `Заявку «${company}» зафіксовано. Telegram: ${reason}`;
