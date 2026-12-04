@@ -13,6 +13,10 @@ import {
 export interface TelegramConfig {
   token: string;
   chatId: string;
+  adsChatId: string;
+  adsChatVerified: boolean;
+  adsVerifiedAt: string;
+  adsLastError: string;
   source: 'env' | 'workspace' | 'none';
 }
 
@@ -65,9 +69,14 @@ export function formatExternalProviderError(
 export function resolveTelegramConfig(): TelegramConfig {
   const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
   const envChat = process.env.TELEGRAM_ADMIN_CHAT_ID?.trim() || '';
+  const envAdsChat = process.env.TELEGRAM_ADS_CHAT_ID?.trim() || '';
 
   const storedEncToken = getSetting('telegram_bot_token_enc');
   const storedChat = (getSetting('telegram_admin_chat_id') || '').trim();
+  const storedAdsChat = getSetting('telegram_ads_chat_id');
+  const verifiedAdsChatId = (getSetting('telegram_ads_verified_chat_id') || '').trim();
+  const adsVerifiedAtRaw = (getSetting('telegram_ads_verified_at') || '').trim();
+  const adsLastError = (getSetting('telegram_ads_last_error') || '').trim();
 
   let workspaceToken = '';
   if (storedEncToken) {
@@ -80,13 +89,24 @@ export function resolveTelegramConfig(): TelegramConfig {
 
   const token = workspaceToken || envToken;
   const chatId = storedChat || envChat;
+  const adsChatId = (storedAdsChat !== null ? storedAdsChat : envAdsChat).trim();
+  const adsChatVerified = Boolean(token && adsChatId && verifiedAdsChatId === adsChatId);
+  const adsVerifiedAt = adsChatVerified ? adsVerifiedAtRaw : '';
   const source: 'env' | 'workspace' | 'none' = workspaceToken || storedChat
     ? 'workspace'
     : envToken
       ? 'env'
       : 'none';
 
-  return { token, chatId, source };
+  return {
+    token,
+    chatId,
+    adsChatId,
+    adsChatVerified,
+    adsVerifiedAt,
+    adsLastError: adsChatVerified ? '' : adsLastError,
+    source,
+  };
 }
 
 export function resolveMetaConfig(): SocialTokenConfig {
@@ -727,7 +747,7 @@ export async function detectTelegramChats(overrideToken?: string): Promise<{
 export async function sendTelegramMessage(
   text: string,
   overrideChatId?: string
-): Promise<{ sent: boolean; reason?: string }> {
+): Promise<{ sent: boolean; messageId?: number; reason?: string }> {
   const cfg = resolveTelegramConfig();
   const targetChat = (overrideChatId || cfg.chatId || '').trim();
   if (!cfg.token) {
@@ -763,7 +783,11 @@ export async function sendTelegramMessage(
       }),
       signal: AbortSignal.timeout(8000),
     });
-    const data = (await res.json()) as { ok?: boolean; description?: string };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: { message_id?: number };
+    };
     if (!res.ok || !data.ok) {
       return {
         sent: false,
@@ -774,7 +798,7 @@ export async function sendTelegramMessage(
         ),
       };
     }
-    return { sent: true };
+    return { sent: true, messageId: data.result?.message_id };
   } catch (err) {
     return {
       sent: false,
@@ -783,6 +807,367 @@ export async function sendTelegramMessage(
       ),
     };
   }
+}
+
+export function saveTelegramAdsChatId(rawChatId: string): {
+  ok: boolean;
+  adsChatId: string;
+  error?: string;
+} {
+  const clean = rawChatId.trim();
+  if (clean) {
+    const validId = /^-?\d{5,24}$/.test(clean) || /^@[a-zA-Z0-9_]{4,64}$/.test(clean);
+    if (!validId) {
+      return {
+        ok: false,
+        adsChatId: '',
+        error: 'Некоректний Telegram Chat ID для рекламної групи. Приклад: -1004336110025 або @channel.',
+      };
+    }
+    const cfg = resolveTelegramConfig();
+    const botId = getBotIdFromToken(cfg.token);
+    if (botId && clean === botId) {
+      return {
+        ok: false,
+        adsChatId: '',
+        error: `ID ${clean} належить самому боту. Вкажіть ID рекламної групи або каналу.`,
+      };
+    }
+  }
+
+  const prev = (getSetting('telegram_ads_chat_id') || '').trim();
+  setSetting('telegram_ads_chat_id', clean);
+  if (clean !== prev) {
+    setSetting('telegram_ads_verified_chat_id', '');
+    setSetting('telegram_ads_verified_at', '');
+    setSetting('telegram_ads_last_error', '');
+  }
+  return { ok: true, adsChatId: clean };
+}
+
+export interface TelegramAdsGroupTestResult {
+  ok: boolean;
+  chatId: string;
+  chatTitle?: string;
+  chatType?: string;
+  botUsername?: string;
+  botStatus?: string;
+  canSendMessages: boolean;
+  testMessageSent: boolean;
+  messageId?: number;
+  verifiedAt?: string;
+  error?: string;
+}
+
+export async function verifyTelegramAdsGroupAccess(
+  adsChatId: string,
+  token: string
+): Promise<{
+  ok: boolean;
+  chatTitle?: string;
+  chatType?: string;
+  botUsername?: string;
+  botStatus?: string;
+  canSendMessages: boolean;
+  error?: string;
+}> {
+  if (!token) {
+    return {
+      ok: false,
+      canSendMessages: false,
+      error: 'TELEGRAM_BOT_TOKEN не налаштований.',
+    };
+  }
+  if (!adsChatId) {
+    return {
+      ok: false,
+      canSendMessages: false,
+      error: 'Вкажіть Telegram Chat ID для рекламної групи (наприклад, -1004336110025).',
+    };
+  }
+
+  const botId = getBotIdFromToken(token);
+  if (botId && adsChatId === botId) {
+    return {
+      ok: false,
+      canSendMessages: false,
+      error: `ID ${adsChatId} належить самому боту. Вкажіть ID рекламної групи або каналу.`,
+    };
+  }
+
+  try {
+    // 1. Verify bot identity
+    const meRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000),
+    });
+    const meData = (await meRes.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: { id?: number; username?: string };
+    };
+    if (!meRes.ok || !meData.ok || !meData.result?.id) {
+      return {
+        ok: false,
+        canSendMessages: false,
+        error: formatTelegramApiError(
+          meRes.status,
+          meData.description,
+          'Не вдалося перевірити токен Telegram-бота.'
+        ),
+      };
+    }
+    const botUserId = meData.result.id;
+    const botUsername = meData.result.username || '';
+
+    // 2. Verify bot access to the target group/channel
+    const chatRes = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(token)}/getChat?chat_id=${encodeURIComponent(adsChatId)}`,
+      {
+        method: 'GET',
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    const chatData = (await chatRes.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: {
+        id?: number;
+        title?: string;
+        username?: string;
+        type?: string;
+        permissions?: {
+          can_send_messages?: boolean;
+          can_send_photos?: boolean;
+          can_send_media_messages?: boolean;
+        };
+      };
+    };
+    if (!chatRes.ok || !chatData.ok || !chatData.result) {
+      const baseErr = formatTelegramApiError(
+        chatRes.status,
+        chatData.description,
+        'Бот не має доступу до рекламної групи.'
+      );
+      return {
+        ok: false,
+        botUsername,
+        canSendMessages: false,
+        error: `${baseErr} Переконайтеся, що бота @${botUsername || 'nexora'} додано в групу/канал ${adsChatId}.`,
+      };
+    }
+
+    const chatTitle =
+      chatData.result.title ||
+      (chatData.result.username ? `@${chatData.result.username}` : adsChatId);
+    const chatType = chatData.result.type || 'unknown';
+    const defaultPerms = chatData.result.permissions;
+
+    // 3. Verify bot membership status and posting permissions
+    const memRes = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(token)}/getChatMember?chat_id=${encodeURIComponent(adsChatId)}&user_id=${encodeURIComponent(String(botUserId))}`,
+      {
+        method: 'GET',
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    const memData = (await memRes.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: {
+        status?: string;
+        is_member?: boolean;
+        can_post_messages?: boolean;
+        can_send_messages?: boolean;
+        can_send_photos?: boolean;
+        can_send_media_messages?: boolean;
+      };
+    };
+    if (!memRes.ok || !memData.ok || !memData.result) {
+      return {
+        ok: false,
+        chatTitle,
+        chatType,
+        botUsername,
+        canSendMessages: false,
+        error: formatTelegramApiError(
+          memRes.status,
+          memData.description,
+          `Не вдалося перевірити права бота у групі «${chatTitle}».`
+        ),
+      };
+    }
+
+    const member = memData.result;
+    const botStatus = member.status || 'unknown';
+
+    if (botStatus === 'left' || botStatus === 'kicked') {
+      return {
+        ok: false,
+        chatTitle,
+        chatType,
+        botUsername,
+        botStatus,
+        canSendMessages: false,
+        error: `Бот @${botUsername || 'bot'} не є учасником «${chatTitle}» (${botStatus}). Додайте бота в групу з правом публікації повідомлень.`,
+      };
+    }
+
+    if (chatType === 'channel') {
+      if (botStatus !== 'administrator' && botStatus !== 'creator') {
+        return {
+          ok: false,
+          chatTitle,
+          chatType,
+          botUsername,
+          botStatus,
+          canSendMessages: false,
+          error: `У Telegram-каналі «${chatTitle}» бот @${botUsername} повинен бути адміністратором з правом публікації.`,
+        };
+      }
+      if (member.can_post_messages === false) {
+        return {
+          ok: false,
+          chatTitle,
+          chatType,
+          botUsername,
+          botStatus,
+          canSendMessages: false,
+          error: `У боту @${botUsername} в каналі «${chatTitle}» вимкнено право публікації повідомлень (can_post_messages).`,
+        };
+      }
+    } else if (chatType === 'group' || chatType === 'supergroup') {
+      if (botStatus === 'restricted') {
+        const canSend =
+          member.is_member !== false &&
+          member.can_send_messages !== false &&
+          member.can_send_photos !== false;
+        if (!canSend) {
+          return {
+            ok: false,
+            chatTitle,
+            chatType,
+            botUsername,
+            botStatus,
+            canSendMessages: false,
+            error: `У групі «${chatTitle}» для бота @${botUsername} обмежено надсилання повідомлень або фото.`,
+          };
+        }
+      } else if (botStatus === 'member') {
+        if (defaultPerms?.can_send_messages === false || defaultPerms?.can_send_photos === false) {
+          return {
+            ok: false,
+            chatTitle,
+            chatType,
+            botUsername,
+            botStatus,
+            canSendMessages: false,
+            error: `У групі «${chatTitle}» звичайним учасникам заборонено надсилати повідомлення або фото. Зробіть @${botUsername} адміністратором.`,
+          };
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      chatTitle,
+      chatType,
+      botUsername,
+      botStatus,
+      canSendMessages: true,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      canSendMessages: false,
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка мережі при перевірці рекламної групи Telegram.'
+      ),
+    };
+  }
+}
+
+export async function testTelegramAdsGroup(
+  overrideAdsChatId?: string
+): Promise<TelegramAdsGroupTestResult> {
+  if (overrideAdsChatId !== undefined) {
+    const saved = saveTelegramAdsChatId(overrideAdsChatId);
+    if (!saved.ok) {
+      setSetting('telegram_ads_last_error', saved.error || 'Некоректний Chat ID.');
+      return {
+        ok: false,
+        chatId: overrideAdsChatId.trim(),
+        canSendMessages: false,
+        testMessageSent: false,
+        error: saved.error,
+      };
+    }
+  }
+
+  const cfg = resolveTelegramConfig();
+  const targetChatId = cfg.adsChatId;
+
+  const access = await verifyTelegramAdsGroupAccess(targetChatId, cfg.token);
+  if (!access.ok) {
+    setSetting('telegram_ads_verified_chat_id', '');
+    setSetting('telegram_ads_verified_at', '');
+    setSetting('telegram_ads_last_error', access.error || 'Помилка перевірки доступу до групи.');
+    return {
+      ok: false,
+      chatId: targetChatId,
+      chatTitle: access.chatTitle,
+      chatType: access.chatType,
+      botUsername: access.botUsername,
+      botStatus: access.botStatus,
+      canSendMessages: false,
+      testMessageSent: false,
+      error: access.error,
+    };
+  }
+
+  const testMsg = [
+    'NEXORA DIGITAL LAB — Тест рекламної Telegram-групи',
+    `Група / канал: ${access.chatTitle || targetChatId}`,
+    `ID: ${targetChatId}`,
+    'Доступ бота та право публікації підтверджено. Канал готовий до рекламних публікацій.',
+  ].join('\n');
+
+  const sendRes = await sendTelegramMessage(testMsg, targetChatId);
+  if (!sendRes.sent) {
+    const errMsg = sendRes.reason || 'Не вдалося надіслати тестове повідомлення в рекламну групу.';
+    setSetting('telegram_ads_verified_chat_id', '');
+    setSetting('telegram_ads_verified_at', '');
+    setSetting('telegram_ads_last_error', errMsg);
+    return {
+      ok: false,
+      chatId: targetChatId,
+      chatTitle: access.chatTitle,
+      chatType: access.chatType,
+      botUsername: access.botUsername,
+      botStatus: access.botStatus,
+      canSendMessages: false,
+      testMessageSent: false,
+      error: errMsg,
+    };
+  }
+
+  const verifiedAt = new Date().toISOString();
+  setSetting('telegram_ads_verified_chat_id', targetChatId);
+  setSetting('telegram_ads_verified_at', verifiedAt);
+  setSetting('telegram_ads_last_error', '');
+
+  return {
+    ok: true,
+    chatId: targetChatId,
+    chatTitle: access.chatTitle,
+    chatType: access.chatType,
+    botUsername: access.botUsername,
+    botStatus: access.botStatus,
+    canSendMessages: true,
+    testMessageSent: true,
+    messageId: sendRes.messageId,
+    verifiedAt,
+  };
 }
 
 export function resolveLocalAssetFilePath(assetPath: string): string | null {
@@ -814,6 +1199,13 @@ export async function sendTelegramPhotoFile(
   }
   if (!targetChat) {
     return { sent: false, reason: 'TELEGRAM_ADMIN_CHAT_ID не вказаний.' };
+  }
+  const botId = getBotIdFromToken(cfg.token);
+  if (botId && targetChat === botId) {
+    return {
+      sent: false,
+      reason: `Ви вказали ID самого бота (${botId}). Бот не може надсилати повідомлення сам собі.`,
+    };
   }
   const filePath = resolveLocalAssetFilePath(assetPath);
   if (!filePath) {
@@ -983,6 +1375,11 @@ export function getIntegrationsStatus() {
     telegram: {
       connected: Boolean(tg.token),
       hasChatId: Boolean(tg.chatId),
+      adsChatId: tg.adsChatId,
+      hasAdsChatId: Boolean(tg.adsChatId),
+      adsChatVerified: tg.adsChatVerified,
+      adsVerifiedAt: tg.adsVerifiedAt,
+      adsLastError: tg.adsLastError,
       source: tg.source,
       maskedToken: tg.token ? maskSecret(tg.token) : '',
       chatId: tg.chatId,

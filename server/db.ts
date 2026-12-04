@@ -812,6 +812,10 @@ function seedCatalogAndRules(): void {
       insertRule.run(r.id, r.name, r.trigger_event, r.condition_desc, r.action_type, now);
     }
   }
+
+  if (getSetting('telegram_ads_chat_id') === null) {
+    setSetting('telegram_ads_chat_id', '-1004336110025');
+  }
 }
 
 seedCatalogAndRules();

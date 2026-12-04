@@ -178,6 +178,11 @@ export interface IntegrationsStatus {
   telegram: {
     connected: boolean;
     hasChatId: boolean;
+    adsChatId: string;
+    hasAdsChatId: boolean;
+    adsChatVerified: boolean;
+    adsVerifiedAt?: string;
+    adsLastError?: string;
     source: string;
     maskedToken: string;
     chatId: string;
@@ -299,6 +304,9 @@ export interface BillboardAutopilotStatus {
   maskedImgbbKey: string;
   geminiConfigured: boolean;
   telegramReady: boolean;
+  telegramAdsChatId?: string;
+  telegramAdsVerified?: boolean;
+  telegramAdsVerifiedAt?: string;
   instagramReady: boolean;
   totalBannersCount: number;
   cachedBannersCount: number;

@@ -48,8 +48,10 @@ import {
   resolveTelegramConfig,
   resolveTikTokConfig,
   saveMetaToken,
+  saveTelegramAdsChatId,
   saveTikTokToken,
   sendTelegramMessage,
+  testTelegramAdsGroup,
   verifyMetaToken,
   verifyTelegramBot,
   verifyTikTokToken,
@@ -581,7 +583,10 @@ export async function createNexoraApp(
 
   app.post('/api/integrations/telegram', async (req, res) => {
     const token = sanitizeText(req.body?.bot_token, 200);
-    const chatId = sanitizeText(req.body?.chat_id, 64);
+    const hasPersonalChatId = typeof req.body?.chat_id === 'string';
+    const chatId = hasPersonalChatId ? sanitizeText(req.body?.chat_id, 64) : '';
+    const hasAdsChatId = typeof req.body?.ads_chat_id === 'string';
+    const adsChatId = hasAdsChatId ? sanitizeText(req.body?.ads_chat_id, 64) : '';
 
     if (token) {
       const check = await verifyTelegramBot(token);
@@ -608,7 +613,37 @@ export async function createNexoraApp(
       setSetting('telegram_admin_chat_id', chatId);
     }
 
+    if (hasAdsChatId) {
+      const adsSaved = saveTelegramAdsChatId(adsChatId);
+      if (!adsSaved.ok) {
+        res.status(400).json({
+          error: adsSaved.error || 'Некоректний Telegram Chat ID для рекламної групи.',
+          externalProvider: 'telegram',
+        });
+        return;
+      }
+    }
+
     res.json({ ok: true, status: getIntegrationsStatus() });
+  });
+
+  app.post('/api/integrations/telegram/test-ads-group', async (req, res) => {
+    const rawAdsChatId =
+      typeof req.body?.ads_chat_id === 'string'
+        ? sanitizeText(req.body.ads_chat_id, 64)
+        : undefined;
+    const result = await testTelegramAdsGroup(rawAdsChatId);
+    const status = getIntegrationsStatus();
+    if (!result.ok) {
+      res.status(400).json({
+        error: result.error || 'Не вдалося підтвердити рекламну Telegram-групу.',
+        externalProvider: 'telegram',
+        result,
+        status,
+      });
+      return;
+    }
+    res.json({ ok: true, result, status });
   });
 
   app.post('/api/integrations/telegram/detect-chats', async (req, res) => {
@@ -839,25 +874,35 @@ export async function createNexoraApp(
     const body = req.body || {};
     const rawLandingUrl =
       typeof body.landingUrl === 'string' ? sanitizeText(body.landingUrl, 400) : undefined;
-    const status = updateBillboardAutopilotConfig({
-      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-      intervalMinutes:
-        typeof body.intervalMinutes === 'number' ? body.intervalMinutes : undefined,
-      channels:
-        body.channels && typeof body.channels === 'object'
-          ? {
-              telegram:
-                typeof body.channels.telegram === 'boolean' ? body.channels.telegram : undefined,
-              instagram:
-                typeof body.channels.instagram === 'boolean' ? body.channels.instagram : undefined,
-            }
-          : undefined,
-      useAiGeneration:
-        typeof body.useAiGeneration === 'boolean' ? body.useAiGeneration : undefined,
-      landingUrl: rawLandingUrl,
-      imgbbApiKey: sanitizeText(body.imgbbApiKey, 160),
-    });
-    res.json(status);
+    try {
+      const status = updateBillboardAutopilotConfig({
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        intervalMinutes:
+          typeof body.intervalMinutes === 'number' ? body.intervalMinutes : undefined,
+        channels:
+          body.channels && typeof body.channels === 'object'
+            ? {
+                telegram:
+                  typeof body.channels.telegram === 'boolean' ? body.channels.telegram : undefined,
+                instagram:
+                  typeof body.channels.instagram === 'boolean' ? body.channels.instagram : undefined,
+              }
+            : undefined,
+        useAiGeneration:
+          typeof body.useAiGeneration === 'boolean' ? body.useAiGeneration : undefined,
+        landingUrl: rawLandingUrl,
+        imgbbApiKey: sanitizeText(body.imgbbApiKey, 160),
+      });
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Не вдалося оновити налаштування автопілоту.',
+        status: getBillboardAutopilotStatus(),
+      });
+    }
   });
 
   app.post('/api/billboard/autopilot/sync-media', async (_req, res) => {

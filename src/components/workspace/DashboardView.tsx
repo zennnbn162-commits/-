@@ -11,7 +11,16 @@ interface DashboardViewProps {
 
 const FALLBACK_INTEGRATIONS: IntegrationsStatus = {
   gemini: { connected: false, provider: 'Google Gemini API', model: 'gemini-4-hydrogen' },
-  telegram: { connected: false, hasChatId: false, source: 'none', maskedToken: '', chatId: '' },
+  telegram: {
+    connected: false,
+    hasChatId: false,
+    adsChatId: '',
+    hasAdsChatId: false,
+    adsChatVerified: false,
+    source: 'none',
+    maskedToken: '',
+    chatId: '',
+  },
   instagram: { connected: false, mode: 'Потрібен META_ACCESS_TOKEN (Meta OAuth)', note: '' },
   tiktok: { connected: false, mode: 'Потрібен TIKTOK_ACCESS_TOKEN (TikTok OAuth)', note: '' },
 };

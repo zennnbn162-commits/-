@@ -91,6 +91,44 @@ export class MarketingOAuthClientService {
     });
   }
 
+  public async saveTelegramAdsChatId(
+    adsChatId: string,
+    token: string
+  ): Promise<{ ok: boolean; status: IntegrationsStatus }> {
+    return apiRequest<{ ok: boolean; status: IntegrationsStatus }>('/api/integrations/telegram', {
+      method: 'POST',
+      token,
+      body: { ads_chat_id: adsChatId },
+    });
+  }
+
+  public async testTelegramAdsGroup(
+    adsChatId: string | undefined,
+    token: string
+  ): Promise<{
+    ok: boolean;
+    result: {
+      ok: boolean;
+      chatId: string;
+      chatTitle?: string;
+      chatType?: string;
+      botUsername?: string;
+      botStatus?: string;
+      canSendMessages: boolean;
+      testMessageSent: boolean;
+      messageId?: number;
+      verifiedAt?: string;
+      error?: string;
+    };
+    status: IntegrationsStatus;
+  }> {
+    return apiRequest('/api/integrations/telegram/test-ads-group', {
+      method: 'POST',
+      token,
+      body: adsChatId !== undefined ? { ads_chat_id: adsChatId } : {},
+    });
+  }
+
   public async startOAuth2Popup(
     provider: SocialOAuthProvider,
     token: string

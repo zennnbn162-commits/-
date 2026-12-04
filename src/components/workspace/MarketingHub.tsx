@@ -129,6 +129,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
   const [publishUrlByItem, setPublishUrlByItem] = useState<Record<string, string>>({});
 
   const [billboard, setBillboard] = useState<BillboardAutopilotStatus | null>(null);
+  const [tgAdsChatInput, setTgAdsChatInput] = useState('');
   const [imgbbKeyInput, setImgbbKeyInput] = useState('');
   const [landingUrlInput, setLandingUrlInput] = useState('');
   const [billboardBusy, setBillboardBusy] = useState<string | null>(null);
@@ -147,6 +148,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       setContentItems(itemsList);
       setRules(autoData.rules);
       setBillboard(bbStatus);
+      setTgAdsChatInput(intStatus.telegram?.adsChatId || bbStatus.telegramAdsChatId || '');
       setLandingUrlInput((prev) => bbStatus.landingUrl || prev || window.location.origin);
 
       if (withLiveSocial) {
@@ -246,6 +248,42 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Помилка запуску циклу білборду.');
+    } finally {
+      setBillboardBusy(null);
+    }
+  }
+
+  async function handleSaveAdsGroupId() {
+    setError(null);
+    setNotice(null);
+    setBillboardBusy('tg-ads-save');
+    try {
+      await marketingOAuthClient.saveTelegramAdsChatId(tgAdsChatInput, token);
+      setNotice(
+        'Telegram Chat ID для рекламної групи збережено (особистий Chat ID для заявок і Радара не змінено). Виконайте «Тест рекламної групи» перед автопублікацією.'
+      );
+      await loadAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося зберегти Chat ID рекламної групи.');
+    } finally {
+      setBillboardBusy(null);
+    }
+  }
+
+  async function handleTestAdsGroup() {
+    setError(null);
+    setNotice(null);
+    setBillboardBusy('tg-ads-test');
+    try {
+      const res = await marketingOAuthClient.testTelegramAdsGroup(tgAdsChatInput, token);
+      const r = res.result;
+      setNotice(
+        `Тест рекламної групи «${r.chatTitle || r.chatId}» (${r.chatId}) успішний! Бот @${r.botUsername || 'nexora'} має доступ (${r.botStatus}), автопублікацію реклами дозволено.`
+      );
+      await loadAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося перевірити рекламну групу Telegram.');
+      await loadAll(false);
     } finally {
       setBillboardBusy(null);
     }
@@ -789,8 +827,14 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                     className="rounded border-slate-400"
                   />
                   Telegram (автофото + текст){' '}
-                  <span className="text-[10px] text-emerald-500 font-semibold">
-                    {billboard.telegramReady ? 'готово' : 'не підкл.'}
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      billboard.telegramReady
+                        ? 'text-emerald-500'
+                        : 'text-amber-500'
+                    }`}
+                  >
+                    {billboard.telegramReady ? 'готово' : 'очікує тест групи'}
                   </span>
                 </label>
                 <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
@@ -809,6 +853,51 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                     {billboard.instagramReady ? 'токен є' : 'не підкл.'}
                   </span>
                 </label>
+              </div>
+
+              <div className="sm:col-span-2 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Telegram Chat ID для рекламної групи
+                  </label>
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      billboard.telegramAdsVerified
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {billboard.telegramAdsVerified
+                      ? 'Підтверджено (автопублікація дозволена)'
+                      : 'Автопублікацію заблоковано до успішного тесту'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={tgAdsChatInput}
+                    onChange={(e) => setTgAdsChatInput(e.target.value)}
+                    placeholder="-1004336110025"
+                    className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs font-mono text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={billboardBusy !== null}
+                    onClick={handleSaveAdsGroupId}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Зберегти ID
+                  </button>
+                  <button
+                    type="button"
+                    disabled={billboardBusy !== null}
+                    onClick={handleTestAdsGroup}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 disabled:opacity-60 text-cyan-700 dark:text-cyan-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Send className="w-3 h-3" />
+                    {billboardBusy === 'tg-ads-test' ? 'Тест...' : 'Тест рекламної групи'}
+                  </button>
+                </div>
               </div>
 
               <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">

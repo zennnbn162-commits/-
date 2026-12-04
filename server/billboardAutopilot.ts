@@ -224,7 +224,8 @@ export function getBillboardAutopilotStatus() {
   const cdnCache = getBillboardCdnCache();
   const uniqueImages = Array.from(new Set(BILLBOARD_SLOTS.map((s) => s.imagePath)));
   const cachedBannersCount = uniqueImages.filter((p) => Boolean(cdnCache[p])).length;
-  const tgReady = Boolean(resolveTelegramConfig().token && resolveTelegramConfig().chatId);
+  const tg = resolveTelegramConfig();
+  const tgReady = Boolean(tg.token && tg.adsChatId && tg.adsChatVerified);
   const igReady = Boolean(resolveMetaConfig().token);
 
   return {
@@ -235,6 +236,9 @@ export function getBillboardAutopilotStatus() {
     maskedImgbbKey: imgbb.key ? maskSecret(imgbb.key) : '',
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     telegramReady: tgReady,
+    telegramAdsChatId: tg.adsChatId,
+    telegramAdsVerified: tg.adsChatVerified,
+    telegramAdsVerifiedAt: tg.adsVerifiedAt,
     instagramReady: igReady,
     totalBannersCount: uniqueImages.length,
     cachedBannersCount,
@@ -265,6 +269,30 @@ export function updateBillboardAutopilotConfig(patch: {
     }
   }
 
+  const nextChannels = {
+    telegram:
+      typeof patch.channels?.telegram === 'boolean'
+        ? patch.channels.telegram
+        : current.channels.telegram,
+    instagram:
+      typeof patch.channels?.instagram === 'boolean'
+        ? patch.channels.instagram
+        : current.channels.instagram,
+  };
+  const tgCfg = resolveTelegramConfig();
+  const igReady = Boolean(resolveMetaConfig().token);
+
+  if (
+    patch.enabled === true &&
+    nextChannels.telegram &&
+    !tgCfg.adsChatVerified &&
+    (!nextChannels.instagram || !igReady)
+  ) {
+    throw new Error(
+      'Автопублікацію в Telegram заблоковано: спочатку успішно виконайте «Тест рекламної групи» для підтвердження доступу та прав.'
+    );
+  }
+
   const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
   const nextInterval =
     typeof patch.intervalMinutes === 'number' && Number.isFinite(patch.intervalMinutes)
@@ -275,16 +303,7 @@ export function updateBillboardAutopilotConfig(patch: {
     ...current,
     enabled: nextEnabled,
     intervalMinutes: nextInterval,
-    channels: {
-      telegram:
-        typeof patch.channels?.telegram === 'boolean'
-          ? patch.channels.telegram
-          : current.channels.telegram,
-      instagram:
-        typeof patch.channels?.instagram === 'boolean'
-          ? patch.channels.instagram
-          : current.channels.instagram,
-    },
+    channels: nextChannels,
     useAiGeneration:
       typeof patch.useAiGeneration === 'boolean'
         ? patch.useAiGeneration
@@ -296,7 +315,9 @@ export function updateBillboardAutopilotConfig(patch: {
         : new Date(Date.now() + nextInterval * 60_000).toISOString()
       : '',
     lastStatus: nextEnabled
-      ? 'Автопілот активний — публікації йтимуть за розкладом автоматично.'
+      ? nextChannels.telegram && !tgCfg.adsChatVerified
+        ? 'Автопілот активний (Telegram очікує успішного тесту рекламної групи).'
+        : 'Автопілот активний — публікації йтимуть за розкладом автоматично.'
       : typeof patch.landingUrl === 'string' && patch.enabled === undefined
         ? 'Посилання головної сторінки для автопілоту збережено.'
         : 'Автопілот поставлено на паузу.',
@@ -410,11 +431,21 @@ export async function runBillboardCycle(trigger: 'auto' | 'manual'): Promise<{
     let telegramStatus = 'Вимкнено в налаштуваннях';
     let tgOk = false;
     if (state.channels.telegram) {
-      const tgRes = await sendTelegramPhotoFile(slot.imagePath, tgText);
-      tgOk = tgRes.sent;
-      telegramStatus = tgRes.sent
-        ? 'Опубліковано з банером'
-        : `Помилка: ${tgRes.reason || 'не вдалося надіслати'}`;
+      const tgCfg = resolveTelegramConfig();
+      if (!tgCfg.adsChatId) {
+        telegramStatus = 'Пропущено: не вказано Telegram Chat ID для рекламної групи';
+      } else if (!tgCfg.adsChatVerified) {
+        telegramStatus =
+          trigger === 'auto'
+            ? 'Заблоковано автопублікацію: спочатку виконайте «Тест рекламної групи»'
+            : 'Очікує тест групи: спочатку натисніть «Тест рекламної групи»';
+      } else {
+        const tgRes = await sendTelegramPhotoFile(slot.imagePath, tgText, tgCfg.adsChatId);
+        tgOk = tgRes.sent;
+        telegramStatus = tgRes.sent
+          ? `Опубліковано в рекламну групу (${tgCfg.adsChatId})`
+          : `Помилка: ${tgRes.reason || 'не вдалося надіслати'}`;
+      }
     }
 
     let instagramStatus = 'Вимкнено в налаштуваннях';

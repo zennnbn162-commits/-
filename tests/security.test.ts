@@ -973,3 +973,260 @@ test('Integrations endpoints protect all routes with Firebase auth and never mas
     }
   }
 });
+
+test('Telegram ads group (-1004336110025) stays isolated from personal Radar chatId and gates auto-publishing until group test passes', async () => {
+  const projectInfo = securityMod.getFirebaseProjectInfo();
+  const billboardMod = await import('../server/billboardAutopilot.ts');
+  const mockVerifier = {
+    async verifyIdToken(token: string) {
+      if (token === 'admin-valid-token') {
+        return {
+          uid: 'admin-uid-ads',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: true,
+          aud: projectInfo.projectId,
+          iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        };
+      }
+      throw Object.assign(new Error('Invalid token'), { code: 'auth/argument-error' });
+    },
+  };
+
+  const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevTgChat = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  process.env.TELEGRAM_BOT_TOKEN = '9287954677:TestBotTokenValue';
+  process.env.TELEGRAM_ADMIN_CHAT_ID = '8873150893';
+  dbMod.setSetting('telegram_admin_chat_id', '8873150893');
+  dbMod.setSetting('telegram_ads_verified_chat_id', '');
+  dbMod.setSetting('telegram_ads_verified_at', '');
+  const originalFetch = globalThis.fetch;
+
+  const authedApp = await serverMod.createNexoraApp({
+    withVite: false,
+    firebaseVerifier: mockVerifier,
+  });
+  let testServer: http.Server | null = null;
+
+  try {
+    const testBaseUrl = await new Promise<string>((resolve) => {
+      testServer = authedApp.listen(0, '127.0.0.1', () => {
+        const addr = testServer!.address() as AddressInfo;
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    // 1. Default seeded adsChatId is -1004336110025 while personal chatId remains 8873150893
+    const initInt = await fetch(`${testBaseUrl}/api/integrations`, {
+      headers: { Authorization: 'Bearer admin-valid-token' },
+    });
+    assert.equal(initInt.status, 200);
+    const initJson = (await initInt.json()) as {
+      telegram: { chatId: string; adsChatId: string; adsChatVerified: boolean };
+    };
+    assert.equal(initJson.telegram.chatId, '8873150893');
+    assert.equal(initJson.telegram.adsChatId, '-1004336110025');
+    assert.equal(initJson.telegram.adsChatVerified, false);
+
+    // 2. Endpoint requires auth
+    const unauthTestRes = await fetch(`${testBaseUrl}/api/integrations/telegram/test-ads-group`, {
+      method: 'POST',
+    });
+    assert.equal(unauthTestRes.status, 401);
+
+    // 3. Cannot enable Telegram-only autopilot or auto-publish before group test succeeds
+    const blockEnableRes = await fetch(`${testBaseUrl}/api/billboard/autopilot/config`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        enabled: true,
+        channels: { telegram: true, instagram: false },
+      }),
+    });
+    assert.equal(blockEnableRes.status, 400);
+
+    const sentTargets: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.telegram.org/')) {
+        if (url.includes('/getMe')) {
+          return new Response(
+            JSON.stringify({ ok: true, result: { id: 9287954677, username: 'nexora2026_admin_bot' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/getChat?')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { id: -1004336110025, type: 'channel', title: 'NEXORA ADMIN CHAT' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/getChatMember?')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { status: 'administrator', can_post_messages: false },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/sendMessage') || url.includes('/sendPhoto')) {
+          let chatTarget = '';
+          if (typeof init?.body === 'string') {
+            chatTarget = String((JSON.parse(init.body) as { chat_id?: string }).chat_id || '');
+          } else if (init?.body instanceof FormData) {
+            chatTarget = String(init.body.get('chat_id') || '');
+          }
+          sentTargets.push(chatTarget);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    // Even forced auto-cycle does not send Telegram ad when unverified
+    await billboardMod.updateBillboardAutopilotConfig({
+      channels: { telegram: true, instagram: false },
+      useAiGeneration: false,
+    });
+    const gatedRun = await billboardMod.runBillboardCycle('auto');
+    assert.equal(gatedRun.ok, false);
+    assert.match(gatedRun.log.telegramStatus, /Заблоковано автопублікацію/);
+    assert.equal(sentTargets.length, 0);
+
+    // 4. Test fails cleanly if bot lacks can_post_messages in channel
+    const noPermRes = await fetch(`${testBaseUrl}/api/integrations/telegram/test-ads-group`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ads_chat_id: '-1004336110025' }),
+    });
+    assert.equal(noPermRes.status, 400);
+    const noPermJson = (await noPermRes.json()) as {
+      error?: string;
+      status: { telegram: { adsChatVerified: boolean; chatId: string } };
+    };
+    assert.match(noPermJson.error || '', /can_post_messages|публікац/i);
+    assert.equal(noPermJson.status.telegram.adsChatVerified, false);
+    assert.equal(noPermJson.status.telegram.chatId, '8873150893');
+
+    // 5. Grant can_post_messages: true -> Test succeeds -> Auto ad publishes to -1004336110025 while personal test still goes to 8873150893
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.telegram.org/')) {
+        if (url.includes('/getMe')) {
+          return new Response(
+            JSON.stringify({ ok: true, result: { id: 9287954677, username: 'nexora2026_admin_bot' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/getChat?')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { id: -1004336110025, type: 'channel', title: 'NEXORA ADMIN CHAT' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/getChatMember?')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { status: 'administrator', can_post_messages: true },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/sendMessage') || url.includes('/sendPhoto')) {
+          let chatTarget = '';
+          if (typeof init?.body === 'string') {
+            chatTarget = String((JSON.parse(init.body) as { chat_id?: string }).chat_id || '');
+          } else if (init?.body instanceof FormData) {
+            chatTarget = String(init.body.get('chat_id') || '');
+          }
+          sentTargets.push(chatTarget);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 888 } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const okTestRes = await fetch(`${testBaseUrl}/api/integrations/telegram/test-ads-group`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ads_chat_id: '-1004336110025' }),
+    });
+    assert.equal(okTestRes.status, 200);
+    const okTestJson = (await okTestRes.json()) as {
+      ok: boolean;
+      result: { chatId: string; testMessageSent: boolean; canSendMessages: boolean; messageId?: number };
+      status: { telegram: { chatId: string; adsChatId: string; adsChatVerified: boolean } };
+    };
+    assert.equal(okTestJson.ok, true);
+    assert.equal(okTestJson.result.testMessageSent, true);
+    assert.equal(okTestJson.result.canSendMessages, true);
+    assert.equal(okTestJson.result.messageId, 888);
+    assert.equal(okTestJson.status.telegram.adsChatVerified, true);
+    assert.equal(okTestJson.status.telegram.chatId, '8873150893');
+    assert.equal(sentTargets.at(-1), '-1004336110025');
+
+    // Now auto ad cycle sends strictly to -1004336110025
+    const autoAdRes = await billboardMod.runBillboardCycle('auto');
+    assert.equal(autoAdRes.ok, true);
+    assert.match(autoAdRes.log.telegramStatus, /-1004336110025/);
+    assert.equal(sentTargets.at(-1), '-1004336110025');
+
+    // Personal Radar/Leads test continues sending strictly to 8873150893
+    const personalTestRes = await fetch(`${testBaseUrl}/api/integrations/telegram/test`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-valid-token' },
+    });
+    assert.equal(personalTestRes.status, 200);
+    assert.equal(sentTargets.at(-1), '8873150893');
+
+    // Changing ads_chat_id invalidates verification while keeping personal chatId unchanged
+    await fetch(`${testBaseUrl}/api/integrations/telegram`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ads_chat_id: '-1009999999999' }),
+    });
+    const afterChangeRes = await fetch(`${testBaseUrl}/api/integrations`, {
+      headers: { Authorization: 'Bearer admin-valid-token' },
+    });
+    const afterChangeJson = (await afterChangeRes.json()) as {
+      telegram: { chatId: string; adsChatId: string; adsChatVerified: boolean };
+    };
+    assert.equal(afterChangeJson.telegram.chatId, '8873150893');
+    assert.equal(afterChangeJson.telegram.adsChatId, '-1009999999999');
+    assert.equal(afterChangeJson.telegram.adsChatVerified, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    if (prevTgChat === undefined) delete process.env.TELEGRAM_ADMIN_CHAT_ID;
+    else process.env.TELEGRAM_ADMIN_CHAT_ID = prevTgChat;
+    if (testServer) {
+      await new Promise<void>((resolve) => testServer!.close(() => resolve()));
+    }
+  }
+});
