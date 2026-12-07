@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { FileText, Plus, Search, Trash2, X } from 'lucide-react';
+import { Copy, ExternalLink, FileText, Plus, Search, Trash2, X } from 'lucide-react';
 import { formatDateTime, formatUah } from '../../lib/api';
+import { buildContactSendLinks } from '../../lib/contactLinks';
 import {
   addLeadInteraction,
   createInvoice,
@@ -49,6 +50,7 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   const [interactionChannel, setInteractionChannel] = useState('Telegram');
   const [invoiceTitle, setInvoiceTitle] = useState('');
   const [invoiceAmount, setInvoiceAmount] = useState('');
+  const [copiedInvId, setCopiedInvId] = useState<string | null>(null);
 
   async function loadData() {
     setLoading(true);
@@ -430,35 +432,106 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
 
               {selectedLeadInvoices.length > 0 && (
                 <div className="space-y-2">
-                  {selectedLeadInvoices.map((inv) => (
-                    <div
-                      key={inv.id}
-                      className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060A14] flex items-center justify-between gap-3"
-                    >
-                      <div>
-                        <div className="text-xs font-mono font-semibold text-slate-900 dark:text-white">
-                          {inv.invoice_number} · {formatUah(inv.total_amount)}
+                  {selectedLeadInvoices.map((inv) => {
+                    const proposalText = (inv.ai_proposal_text || '').trim()
+                      ? inv.ai_proposal_text.trim()
+                      : `Добрий день! Надсилаємо пропозицію від NEXORA DIGITAL LAB:\n${inv.title}\nНомер: ${inv.invoice_number}\nОрієнтовна сума: ${formatUah(inv.total_amount)}`;
+                    const { tgHref, waHref, mailHref, igHref } = buildContactSendLinks(
+                      selectedLead.contact_info,
+                      proposalText,
+                      `${inv.title} (${inv.invoice_number}) — NEXORA DIGITAL LAB`
+                    );
+
+                    return (
+                      <div
+                        key={inv.id}
+                        className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060A14] space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-xs font-mono font-semibold text-slate-900 dark:text-white">
+                              {inv.invoice_number} · {formatUah(inv.total_amount)}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400">
+                              {inv.title} · {inv.status}
+                              {inv.paid_at ? ` (${formatDateTime(inv.paid_at)})` : ''}
+                            </div>
+                          </div>
+                          {inv.status !== 'Оплачено' ? (
+                            <button
+                              type="button"
+                              onClick={() => handlePayInvoice(inv.id)}
+                              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                            >
+                              Підтвердити оплату
+                            </button>
+                          ) : (
+                            <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                              Оплачено
+                            </span>
+                          )}
                         </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          {inv.status}
-                          {inv.paid_at ? ` (${formatDateTime(inv.paid_at)})` : ''}
+
+                        <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(proposalText);
+                              setCopiedInvId(inv.id);
+                              setTimeout(() => setCopiedInvId(null), 1800);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            {copiedInvId === inv.id ? 'Скопійовано' : 'Копіювати'}
+                          </button>
+                          {tgHref && (
+                            <a
+                              href={tgHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[11px] font-semibold hover:bg-sky-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Telegram
+                            </a>
+                          )}
+                          {waHref && (
+                            <a
+                              href={waHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold hover:bg-emerald-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              WhatsApp
+                            </a>
+                          )}
+                          {mailHref && (
+                            <a
+                              href={mailHref}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[11px] font-semibold hover:bg-indigo-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Email
+                            </a>
+                          )}
+                          {igHref && (
+                            <a
+                              href={igHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => navigator.clipboard.writeText(proposalText)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-pink-500/40 bg-pink-500/10 text-pink-600 dark:text-pink-400 text-[11px] font-semibold hover:bg-pink-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Instagram
+                            </a>
+                          )}
                         </div>
                       </div>
-                      {inv.status !== 'Оплачено' ? (
-                        <button
-                          type="button"
-                          onClick={() => handlePayInvoice(inv.id)}
-                          className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
-                        >
-                          Підтвердити оплату
-                        </button>
-                      ) : (
-                        <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                          Оплачено
-                        </span>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

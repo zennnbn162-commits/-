@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bot, Check, Copy, ExternalLink, FileCheck2, FileText, Send } from 'lucide-react';
-import { apiRequest, formatUah, safeExternalUrl } from '../../lib/api';
+import { apiRequest, formatUah } from '../../lib/api';
+import { buildContactSendLinks } from '../../lib/contactLinks';
 import {
   addLeadInteraction,
   createInvoice,
@@ -363,7 +364,13 @@ export function SalesAgentView({
             <select
               id="agent-lead-select"
               value={selectedLeadId}
-              onChange={(e) => setSelectedLeadId(e.target.value)}
+              onChange={(e) => {
+                setSelectedLeadId(e.target.value);
+                setResult(null);
+                setOutreachDraft('');
+                setError(null);
+                setStatusMessage(null);
+              }}
               className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-sm text-slate-900 dark:text-white"
             >
               {leads.map((l) => (
@@ -437,6 +444,18 @@ export function SalesAgentView({
               <div className="flex flex-wrap items-center justify-end gap-3">
                 <button
                   type="button"
+                  onClick={() => {
+                    if (!result?.commercialProposal) return;
+                    setOutreachDraft(result.commercialProposal);
+                    setStatusMessage('Текст повної КП підставлено у повідомлення клієнту нижче.');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 text-xs font-semibold hover:bg-cyan-500/20 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Вставити КП у повідомлення
+                </button>
+                <button
+                  type="button"
                   onClick={handleCopyProposal}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
@@ -472,34 +491,11 @@ export function SalesAgentView({
                 className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-sm text-slate-900 dark:text-white"
               />
               {(() => {
-                const contact = (currentLead?.contact_info || '').trim();
-                const encodedText = encodeURIComponent(outreachDraft);
-                const digits = contact.replace(/[^\d]/g, '');
-                const emailMatch = contact.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-                const tgHandleMatch = contact.match(/(?:t\.me\/|@)([a-zA-Z0-9_]{4,})/i);
-                const igMatch = contact.match(/instagram\.com\/([a-zA-Z0-9_.]+)/i);
-                const extUrl = safeExternalUrl(contact);
-                const phoneIntl =
-                  digits.length >= 10
-                    ? digits.startsWith('0')
-                      ? `38${digits}`
-                      : digits
-                    : '';
-
-                const tgHref = tgHandleMatch
-                  ? `https://t.me/${tgHandleMatch[1]}?text=${encodedText}`
-                  : phoneIntl
-                    ? `https://t.me/+${phoneIntl}?text=${encodedText}`
-                    : '';
-                const waHref = phoneIntl ? `https://wa.me/${phoneIntl}?text=${encodedText}` : '';
-                const mailHref = emailMatch
-                  ? `mailto:${emailMatch[0]}?subject=${encodeURIComponent(`Пропозиція для ${currentLead?.company_name || 'вашого бізнесу'} — NEXORA DIGITAL LAB`)}&body=${encodedText}`
-                  : '';
-                const igHref = igMatch
-                  ? `https://www.instagram.com/${igMatch[1]}/`
-                  : extUrl && extUrl.includes('instagram.com')
-                    ? extUrl
-                    : '';
+                const { tgHref, waHref, mailHref, igHref } = buildContactSendLinks(
+                  currentLead?.contact_info || '',
+                  outreachDraft,
+                  `Пропозиція для ${currentLead?.company_name || 'вашого бізнесу'} — NEXORA DIGITAL LAB`
+                );
 
                 return (
                   <div className="flex flex-wrap items-center justify-between gap-2.5">
