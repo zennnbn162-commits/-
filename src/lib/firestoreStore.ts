@@ -1252,6 +1252,14 @@ export async function updateIoTProjectStatus(id: string, status: string): Promis
   }
 }
 
+export async function deleteIoTProject(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'iot_mobile_projects', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `iot_mobile_projects/${id}`);
+  }
+}
+
 // --- Dashboard Aggregator ---
 
 export async function fetchDashboardData(
