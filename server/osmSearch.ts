@@ -1,4 +1,5 @@
 import type { DiscoveredProspect } from './ai.ts';
+import { safeFetchWithRedirects } from './security.ts';
 
 interface PhotonFeature {
   properties?: {
@@ -86,6 +87,83 @@ function buildSocialFromTags(tags: Record<string, string>): string {
   return parts.slice(0, 2).join(' · ');
 }
 
+interface ExtractedWebsiteContacts {
+  phone?: string;
+  email?: string;
+  telegram?: string;
+  instagram?: string;
+  facebook?: string;
+}
+
+async function extractPublicWebsiteContacts(rawWebsite: string): Promise<ExtractedWebsiteContacts> {
+  const cleanUrl = rawWebsite.trim();
+  if (!/^https?:\/\//i.test(cleanUrl)) return {};
+  try {
+    const res = await safeFetchWithRedirects(
+      cleanUrl,
+      {
+        headers: {
+          'User-Agent': 'NEXORA-ContactEnricher/1.0',
+          Accept: 'text/html',
+        },
+      },
+      { httpsOnly: false, maxRedirects: 2, timeoutMs: 3200 }
+    );
+    if (!res.ok) return {};
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('text/html') && !contentType.includes('xhtml')) {
+      return {};
+    }
+
+    const rawHtml = (await res.text()).slice(0, 220_000);
+    // Strip scripts, styles, and SVGs so CSS @layer or JSON-LD @context / SVG coordinates are never matched
+    const visibleHtml = rawHtml
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ');
+
+    const telHrefMatch = visibleHtml.match(/href=["']tel:([^"']+)["']/i);
+    const visibleText = visibleHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    const uaPhoneMatch = visibleText.match(/(?:\+?38[\s().-]*)?0(?:39|50|63|66|67|68|73|91|92|93|94|95|96|97|98|99)[\s().-]*\d{3}[\s().-]*\d{2}[\s().-]*\d{2}/);
+    const phoneCandidate = (telHrefMatch?.[1] || uaPhoneMatch?.[0] || '').trim();
+    const phoneDigits = phoneCandidate.replace(/[^\d]/g, '');
+    const phone =
+      phoneDigits.length >= 10 && phoneDigits.length <= 13 ? phoneCandidate.slice(0, 24) : undefined;
+
+    const mailtoMatch = visibleHtml.match(/href=["']mailto:([^"'?#\s]+)["']/i);
+    const textEmailMatch = visibleText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    const rawEmail = (mailtoMatch?.[1] || textEmailMatch?.[0] || '').trim();
+    const email =
+      rawEmail &&
+      !/\.(?:png|jpg|jpeg|webp|svg|gif|css|js)$/i.test(rawEmail) &&
+      !rawEmail.toLowerCase().includes('example.')
+        ? rawEmail.slice(0, 120)
+        : undefined;
+
+    const tgMatch = visibleHtml.match(/https?:\/\/(?:t\.me|telegram\.me)\/([a-zA-Z0-9_]{4,40})/i);
+    const telegram =
+      tgMatch?.[1] && !['share', 'joinchat', 's'].includes(tgMatch[1].toLowerCase())
+        ? `https://t.me/${tgMatch[1]}`
+        : undefined;
+
+    const igMatch = visibleHtml.match(/https?:\/\/(?:www\.)?instagram\.com\/([a-zA-Z0-9_.]{2,40})/i);
+    const instagram =
+      igMatch?.[1] && !['p', 'reel', 'explore', 'accounts'].includes(igMatch[1].toLowerCase())
+        ? `https://instagram.com/${igMatch[1]}`
+        : undefined;
+
+    const fbMatch = visibleHtml.match(/https?:\/\/(?:www\.)?facebook\.com\/([a-zA-Z0-9_.]{2,60})/i);
+    const facebook =
+      fbMatch?.[1] && !['sharer', 'share.php', 'tr'].includes(fbMatch[1].toLowerCase())
+        ? `https://facebook.com/${fbMatch[1]}`
+        : undefined;
+
+    return { phone, email, telegram, instagram, facebook };
+  } catch {
+    return {};
+  }
+}
+
 function normalizeOsmType(shortType?: string): 'node' | 'way' | 'relation' | null {
   const t = (shortType || '').toUpperCase();
   if (t === 'N') return 'node';
@@ -169,7 +247,12 @@ export async function searchOpenStreetMapBusinesses(input: {
       const osmType = normalizeOsmType(p.osm_type);
       const tags =
         osmType && p.osm_id ? await fetchOsmTags(osmType, p.osm_id) : ({} as Record<string, string>);
-      return { p, osmType, tags };
+      const website = cleanTag(tags, ['contact:website', 'website', 'url']);
+      const tagPhone = cleanTag(tags, ['contact:phone', 'phone', 'contact:mobile', 'mobile']);
+      const tagSocial = buildSocialFromTags(tags);
+      const webContacts =
+        website && (!tagPhone || !tagSocial) ? await extractPublicWebsiteContacts(website) : {};
+      return { p, osmType, tags, website, tagPhone, tagSocial, webContacts };
     })
   );
 
@@ -177,16 +260,28 @@ export async function searchOpenStreetMapBusinesses(input: {
   const sources: Array<{ title: string; uri: string }> = [];
   const seenNames = new Set<string>();
 
-  for (const { p, osmType, tags } of enriched) {
+  for (const { p, osmType, tags, website, tagPhone, tagSocial, webContacts } of enriched) {
     const name = (tags['name:uk'] || tags.name || p.name || '').trim();
     if (!name) continue;
     const nameKey = name.toLowerCase();
     if (seenNames.has(nameKey)) continue;
     seenNames.add(nameKey);
 
-    const phone = cleanTag(tags, ['contact:phone', 'phone', 'contact:mobile', 'mobile']);
-    const messengerOrSocial = buildSocialFromTags(tags);
-    const website = cleanTag(tags, ['contact:website', 'website', 'url']);
+    const phone = tagPhone || webContacts.phone || '';
+    const socialParts = [
+      tagSocial,
+      webContacts.telegram,
+      webContacts.instagram,
+      webContacts.email,
+      webContacts.facebook,
+    ].filter((v): v is string => Boolean(v));
+    const uniqueSocials: string[] = [];
+    for (const s of socialParts) {
+      if (!uniqueSocials.some((u) => u.toLowerCase() === s.toLowerCase())) {
+        uniqueSocials.push(s);
+      }
+    }
+    const messengerOrSocial = uniqueSocials.slice(0, 2).join(' · ');
     const street = (tags['addr:street'] || p.street || '').trim();
     const house = (tags['addr:housenumber'] || p.housenumber || '').trim();
     const cityName = (tags['addr:city'] || p.city || cleanRegion).trim();
@@ -235,7 +330,7 @@ export async function searchOpenStreetMapBusinesses(input: {
       recommendedService,
       matchedKeywords: [primaryTerm],
       estimatedAmountUah: !website ? 22000 : 16000,
-      priority: phone || !website ? 'Високий' : 'Середній',
+      priority: phone || messengerOrSocial ? 'Високий' : !website ? 'Високий' : 'Середній',
     });
   }
 

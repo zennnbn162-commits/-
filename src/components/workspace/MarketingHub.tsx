@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { ApiRequestError, formatDateTime, formatShortDate, formatUah } from '../../lib/api';
 import { marketingOAuthClient } from '../../services/marketingOAuthClient';
+import { BannerGenerator } from './BannerGenerator';
 import {
   createContentItem,
   deleteContentItem,
@@ -1556,6 +1557,37 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           </div>
         </div>
       </div>
+
+      {/* Interactive Banner Studio (Generate & Download PNG/JPG) */}
+      <BannerGenerator
+        token={token}
+        imgbbConfigured={Boolean(billboard?.imgbbConfigured)}
+        onUseInPost={async (payload) => {
+          setError(null);
+          let publicUrl = '';
+          if (billboard?.imgbbConfigured) {
+            const uploaded = await marketingOAuthClient.uploadBannerBase64ToImgbb(
+              payload.imageDataUrl,
+              payload.fileName,
+              token
+            );
+            publicUrl = uploaded.url;
+          }
+          setPostForm((prev) => ({
+            ...prev,
+            platform: payload.platform,
+            title: payload.title,
+            caption: payload.caption,
+            hashtags: payload.hashtags,
+            mediaUrl: publicUrl || prev.mediaUrl,
+          }));
+          setNotice(
+            publicUrl
+              ? `Банер «${payload.title}» завантажено на ImgBB CDN (${publicUrl}) та підставлено у форму публікації нижче.`
+              : `Текст банера «${payload.title}» підставлено у форму публікації нижче. Натисніть «Завантажити JPG» вище або підключіть ImgBB API Key для авто-URL.`
+          );
+        }}
+      />
 
       {/* Ready NEXORA DIGITAL LAB Ad Creatives */}
       <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] space-y-4">

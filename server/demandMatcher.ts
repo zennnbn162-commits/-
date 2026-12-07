@@ -566,3 +566,129 @@ export async function scanFreelancehuntProjects(
     return { prospects: [], sources: [] };
   }
 }
+
+interface ProzorroTenderItem {
+  id?: string;
+  tenderID?: string;
+  title?: string;
+  value?: { amount?: number; currency?: string };
+  procuringEntity?: {
+    name?: string;
+    address?: { locality?: string; region?: string };
+    contactPoint?: {
+      name?: string;
+      email?: string;
+      telephone?: string;
+      url?: string;
+    };
+  };
+}
+
+export async function scanProzorroItTenders(
+  extraKeywords: string[] = []
+): Promise<{
+  prospects: Array<DiscoveredProspect & { leadType: 'demand'; sourceUrl?: string }>;
+  sources: Array<{ title: string; uri: string }>;
+}> {
+  const apiUrl =
+    'https://public-api.prozorro.gov.ua/api/2.5/tenders?descending=1&limit=45&opt_fields=title,procuringEntity,value,tenderID';
+  try {
+    const res = await safeFetchWithRedirects(
+      apiUrl,
+      {
+        headers: {
+          'User-Agent': 'NEXORA-DemandRadar/1.0',
+          Accept: 'application/json',
+        },
+      },
+      { httpsOnly: true, maxRedirects: 2, timeoutMs: 7000 }
+    );
+    if (!res.ok) return { prospects: [], sources: [] };
+    const data = (await res.json()) as { data?: ProzorroTenderItem[] };
+    const items = Array.isArray(data.data) ? data.data : [];
+    const prospects: Array<DiscoveredProspect & { leadType: 'demand'; sourceUrl?: string }> = [];
+
+    for (const item of items) {
+      const title = (item.title || '').trim();
+      const tenderId = (item.tenderID || '').trim();
+      if (!title || !tenderId) continue;
+
+      const lowTitle = title.toLowerCase();
+      let matchedRule: ServiceMatchRule | null = null;
+      const matchedKeywords: string[] = [];
+
+      for (const rule of SERVICE_RULES) {
+        for (const rx of rule.patterns) {
+          const m = title.match(rx);
+          if (m?.[0]) {
+            if (!matchedRule) matchedRule = rule;
+            const tok = m[0].trim();
+            if (!matchedKeywords.some((k) => k.toLowerCase() === tok.toLowerCase())) {
+              matchedKeywords.push(tok);
+            }
+          }
+        }
+      }
+
+      if (!matchedRule && /(?:програмн|портал|автоматиз|інформацій|реєстр|веб|діджитал)/i.test(lowTitle)) {
+        matchedRule = SERVICE_RULES[3];
+        matchedKeywords.push('цифрові послуги');
+      }
+
+      for (const kw of extraKeywords) {
+        const clean = kw.trim();
+        if (clean.length >= 3 && lowTitle.includes(clean.toLowerCase())) {
+          if (!matchedKeywords.some((k) => k.toLowerCase() === clean.toLowerCase())) {
+            matchedKeywords.push(clean);
+          }
+        }
+      }
+
+      if (!matchedRule && matchedKeywords.length === 0) continue;
+
+      const chosenRule = matchedRule || SERVICE_RULES[3];
+      const entity = item.procuringEntity;
+      const cp = entity?.contactPoint;
+      const phone = (cp?.telephone || '').trim();
+      const email = (cp?.email || '').trim();
+      const tenderUrl = `https://prozorro.gov.ua/tender/${encodeURIComponent(tenderId)}`;
+      const amount = Number(item.value?.amount || 0);
+      const estimatedAmountUah =
+        Number.isFinite(amount) && amount >= 1000 ? Math.round(amount) : chosenRule.estimatedAmountUah;
+      const orgName = (entity?.name || `Замовник ${tenderId}`).trim().slice(0, 120);
+      const location = [entity?.address?.locality, entity?.address?.region]
+        .filter(Boolean)
+        .join(', ');
+
+      prospects.push({
+        companyName: orgName,
+        category: 'Тендер / Закупівля (Prozorro)',
+        contactInfo: [phone, email, tenderUrl].filter(Boolean).join(' · '),
+        phone: phone || undefined,
+        messengerOrSocial: email || undefined,
+        website: tenderUrl,
+        address: location || 'Україна (Prozorro)',
+        publicSummary: `${title}${cp?.name ? ` · Контакт: ${cp.name}` : ''}`,
+        detectedNeeds: `Офіційна закупівля Prozorro (${tenderId}): ${title.slice(0, 220)}`,
+        recommendedService: chosenRule.serviceName,
+        matchedKeywords: matchedKeywords.slice(0, 5),
+        estimatedAmountUah,
+        priority: phone || email ? 'Високий' : 'Середній',
+        leadType: 'demand',
+        sourceUrl: tenderUrl,
+      });
+
+      if (prospects.length >= 6) break;
+    }
+
+    return {
+      prospects,
+      sources:
+        prospects.length > 0
+          ? [{ title: 'Публічні закупівлі Prozorro (API)', uri: 'https://prozorro.gov.ua' }]
+          : [],
+    };
+  } catch {
+    return { prospects: [], sources: [] };
+  }
+}

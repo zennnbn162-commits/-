@@ -279,6 +279,18 @@ export class MarketingOAuthClientService {
       }
     );
   }
+
+  public async uploadBannerBase64ToImgbb(
+    imageDataUrl: string,
+    fileName: string,
+    token: string
+  ): Promise<{ ok: boolean; url: string }> {
+    return apiRequest<{ ok: boolean; url: string }>('/api/integrations/imgbb/upload-base64', {
+      method: 'POST',
+      token,
+      body: { imageDataUrl, fileName },
+    });
+  }
 }
 
 export const marketingOAuthClient = new MarketingOAuthClientService();

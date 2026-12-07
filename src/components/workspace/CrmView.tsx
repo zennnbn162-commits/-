@@ -51,6 +51,8 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   const [invoiceTitle, setInvoiceTitle] = useState('');
   const [invoiceAmount, setInvoiceAmount] = useState('');
   const [copiedInvId, setCopiedInvId] = useState<string | null>(null);
+  const [quickPitch, setQuickPitch] = useState('');
+  const [crmNotice, setCrmNotice] = useState<string | null>(null);
 
   async function loadData() {
     setLoading(true);
@@ -111,7 +113,7 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
 
   async function handleUpdateLeadField(
     leadId: string,
-    patch: Partial<{ next_action: string; reminder_at: string }>
+    patch: Partial<{ next_action: string; reminder_at: string; contact_info: string }>
   ) {
     try {
       await updateLead(leadId, patch);
@@ -286,7 +288,13 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                     return (
                       <tr
                         key={lead.id}
-                        onClick={() => setSelectedLead(lead)}
+                        onClick={() => {
+                          setSelectedLead(lead);
+                          setCrmNotice(null);
+                          setQuickPitch(
+                            `Добрий день${lead.contact_name && lead.contact_name !== lead.company_name ? `, ${lead.contact_name}` : ''}! Це NEXORA DIGITAL LAB.\n\nПо вашому запиту (${lead.company_name}) можемо підготувати рішення під ключ${lead.potential_amount ? ` (орієнтовно від ${formatUah(lead.potential_amount)})` : ''}. Підкажіть, зручно обговорити деталі та показати прототип?`
+                          );
+                        }}
                         className={`cursor-pointer transition-colors ${
                           active
                             ? 'bg-cyan-500/10'
@@ -381,6 +389,24 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                 </p>
               </div>
 
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Контакт клієнта (можна редагувати: @telegram, телефон, email, URL)
+                </label>
+                <input
+                  type="text"
+                  defaultValue={selectedLead.contact_info}
+                  onBlur={(e) => {
+                    const nextContact = e.target.value.trim();
+                    if (nextContact && nextContact !== selectedLead.contact_info) {
+                      handleUpdateLeadField(selectedLead.id, { contact_info: nextContact });
+                    }
+                  }}
+                  placeholder="+380..., @username, email або https://..."
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-xs font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
@@ -412,6 +438,142 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                 </div>
               </div>
 
+              {/* Quick direct send bar right in CRM */}
+              {(() => {
+                const links = buildContactSendLinks(
+                  selectedLead.contact_info,
+                  quickPitch,
+                  `Пропозиція для ${selectedLead.company_name} — NEXORA DIGITAL LAB`
+                );
+                return (
+                  <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060A14] space-y-2.5">
+                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Швидка відправка пропозиції клієнту
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={quickPitch}
+                      onChange={(e) => setQuickPitch(e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs text-slate-900 dark:text-white"
+                    />
+                    {crmNotice && (
+                      <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                        {crmNotice}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(quickPitch);
+                          setCrmNotice('Текст пропозиції скопійовано.');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Копіювати
+                      </button>
+                      {links.tgHref && (
+                        <a
+                          href={links.tgHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[11px] font-semibold hover:bg-sky-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Telegram
+                        </a>
+                      )}
+                      {links.waHref && (
+                        <a
+                          href={links.waHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold hover:bg-emerald-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          WhatsApp
+                        </a>
+                      )}
+                      {links.viberHref && (
+                        <a
+                          href={links.viberHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            navigator.clipboard.writeText(quickPitch);
+                            setCrmNotice('Текст скопійовано — вставте у Viber.');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-purple-500/40 bg-purple-500/10 text-purple-600 dark:text-purple-400 text-[11px] font-semibold hover:bg-purple-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Viber
+                        </a>
+                      )}
+                      {links.mailHref && (
+                        <a
+                          href={links.mailHref}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[11px] font-semibold hover:bg-indigo-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Email
+                        </a>
+                      )}
+                      {links.igHref && (
+                        <a
+                          href={links.igHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            navigator.clipboard.writeText(quickPitch);
+                            setCrmNotice('Текст скопійовано — вставте в Instagram Direct.');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-pink-500/40 bg-pink-500/10 text-pink-600 dark:text-pink-400 text-[11px] font-semibold hover:bg-pink-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Instagram
+                        </a>
+                      )}
+                      {links.fbHref && (
+                        <a
+                          href={links.fbHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            navigator.clipboard.writeText(quickPitch);
+                            setCrmNotice('Текст скопійовано — вставте у Facebook.');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[11px] font-semibold hover:bg-blue-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Facebook
+                        </a>
+                      )}
+                      {links.portalHref && (
+                        <a
+                          href={links.portalHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            navigator.clipboard.writeText(quickPitch);
+                            setCrmNotice('Текст скопійовано — вставте на відкритій сторінці.');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold hover:bg-amber-500/20"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          {links.portalLabel}
+                        </a>
+                      )}
+                    </div>
+                    {links.hint && (
+                      <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                        {links.hint}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="pt-1">
                 <button
                   type="button"
@@ -436,11 +598,12 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                     const proposalText = (inv.ai_proposal_text || '').trim()
                       ? inv.ai_proposal_text.trim()
                       : `Добрий день! Надсилаємо пропозицію від NEXORA DIGITAL LAB:\n${inv.title}\nНомер: ${inv.invoice_number}\nОрієнтовна сума: ${formatUah(inv.total_amount)}`;
-                    const { tgHref, waHref, mailHref, igHref } = buildContactSendLinks(
-                      selectedLead.contact_info,
-                      proposalText,
-                      `${inv.title} (${inv.invoice_number}) — NEXORA DIGITAL LAB`
-                    );
+                    const { tgHref, waHref, viberHref, mailHref, igHref, fbHref, portalHref, portalLabel } =
+                      buildContactSendLinks(
+                        selectedLead.contact_info,
+                        proposalText,
+                        `${inv.title} (${inv.invoice_number}) — NEXORA DIGITAL LAB`
+                      );
 
                     return (
                       <div
@@ -507,6 +670,18 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                               WhatsApp
                             </a>
                           )}
+                          {viberHref && (
+                            <a
+                              href={viberHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => navigator.clipboard.writeText(proposalText)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-purple-500/40 bg-purple-500/10 text-purple-600 dark:text-purple-400 text-[11px] font-semibold hover:bg-purple-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Viber
+                            </a>
+                          )}
                           {mailHref && (
                             <a
                               href={mailHref}
@@ -526,6 +701,30 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                             >
                               <ExternalLink className="w-3 h-3" />
                               Instagram
+                            </a>
+                          )}
+                          {fbHref && (
+                            <a
+                              href={fbHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => navigator.clipboard.writeText(proposalText)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[11px] font-semibold hover:bg-blue-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Facebook
+                            </a>
+                          )}
+                          {portalHref && (
+                            <a
+                              href={portalHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => navigator.clipboard.writeText(proposalText)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold hover:bg-amber-500/20"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              {portalLabel}
                             </a>
                           )}
                         </div>

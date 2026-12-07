@@ -7,6 +7,7 @@ import { getSetting, nowIso, setSetting } from './db.ts';
 import {
   matchNexoraDemand,
   scanFreelancehuntProjects,
+  scanProzorroItTenders,
   scanPublicTelegramChannels,
 } from './demandMatcher.ts';
 import { resolveTelegramConfig, sendTelegramMessage } from './integrations.ts';
@@ -29,7 +30,9 @@ export interface BotHunterStoredLead extends DiscoveredProspect {
     | 'Telegram Радар'
     | 'Telegram Канал'
     | 'Google Попит'
-    | 'Freelancehunt';
+    | 'Freelancehunt'
+    | 'Prozorro Тендер'
+    | 'Комбінований пошук';
 }
 
 export interface BotHunterConfig {
@@ -69,7 +72,7 @@ const TG_OFFSET_KEY = 'bot_hunter_tg_offset';
 
 const DEFAULT_CONFIG: BotHunterConfig = {
   enabled: false,
-  hunterMode: 'demand',
+  hunterMode: 'both',
   listenTelegramCommands: true,
   listenDemandChats: true,
   notifyTelegram: true,
@@ -203,19 +206,98 @@ export async function runCombinedProspectSearch(input: {
   keywords?: string;
   region: string;
   allowAi?: boolean;
-  searchMode?: 'business' | 'demand';
+  searchMode?: 'business' | 'demand' | 'both';
 }): Promise<CombinedSearchResult> {
   const niche = (input.niche || '').trim();
   const keywords = (input.keywords || '').trim();
   const region = (input.region || '').trim() || 'Україна';
-  const searchTerm = keywords || niche;
+  const searchTerm = keywords || niche || 'стоматологія';
+
+  if (input.searchMode === 'both') {
+    const cfg = readConfig();
+    const channelsList = parseKeywordQueue(cfg.telegramChannels);
+    const demandKw = parseKeywordQueue(keywords || cfg.demandKeywords);
+    const bizQuery = keywords || niche || cfg.keywords || 'стоматологія';
+
+    const [osmResult, channelsRes, freelanceRes, prozorroRes, bizAiSettled, demandAiSettled] =
+      await Promise.all([
+        searchOpenStreetMapBusinesses({ query: bizQuery, region }),
+        scanPublicTelegramChannels(channelsList, demandKw),
+        scanFreelancehuntProjects(demandKw),
+        scanProzorroItTenders(demandKw),
+        input.allowAi === false
+          ? Promise.resolve({ ok: false as const, err: new Error('AI-пошук вимкнено.') })
+          : discoverPublicProspects({ niche, keywords: bizQuery, region }).then(
+              (data) => ({ ok: true as const, data }),
+              (err: unknown) => ({ ok: false as const, err })
+            ),
+        input.allowAi === false
+          ? Promise.resolve({ ok: false as const, err: new Error('AI-пошук вимкнено.') })
+          : discoverDemandSignals({ keywords: demandKw.join(', '), region }).then(
+              (data) => ({ ok: true as const, data }),
+              (err: unknown) => ({ ok: false as const, err })
+            ),
+      ]);
+
+    const merged: DiscoveredProspect[] = [
+      ...osmResult.prospects,
+      ...channelsRes.prospects,
+      ...prozorroRes.prospects,
+      ...(bizAiSettled.ok ? bizAiSettled.data.prospects : []),
+      ...(demandAiSettled.ok ? demandAiSettled.data.prospects : []),
+      ...freelanceRes.prospects,
+    ];
+
+    const seen = new Set<string>();
+    const deduped = merged.filter((p) => {
+      const key = `${p.companyName.trim().toLowerCase()}::${(p.website || p.phone || '').trim().toLowerCase()}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+    const mergedSources = [
+      ...osmResult.sources,
+      ...channelsRes.sources,
+      ...prozorroRes.sources,
+      ...freelanceRes.sources,
+      ...(bizAiSettled.ok ? bizAiSettled.data.sources : []),
+      ...(demandAiSettled.ok ? demandAiSettled.data.sources : []),
+    ].filter((s, idx, arr) => arr.findIndex((x) => x.uri === s.uri) === idx);
+
+    const searchQueries = [
+      ...(bizAiSettled.ok ? bizAiSettled.data.searchQueries : []),
+      ...(demandAiSettled.ok ? demandAiSettled.data.searchQueries : []),
+    ].slice(0, 8);
+
+    const aiErr = !bizAiSettled.ok
+      ? formatGeminiError(bizAiSettled.err)
+      : !demandAiSettled.ok
+        ? formatGeminiError(demandAiSettled.err)
+        : undefined;
+
+    if (deduped.length > 0) {
+      return {
+        prospects: deduped,
+        sources: mergedSources,
+        searchQueries,
+        aiWarning:
+          aiErr && input.allowAi !== false
+            ? `${aiErr} Показано контакти з OpenStreetMap, сайтів бізнесів, Prozorro та відкритих стрічок.`
+            : undefined,
+        engineLabel: 'Комбінований пошук',
+      };
+    }
+
+    throw new Error(aiErr || 'Контакти за цим запитом не знайдено.');
+  }
 
   if (input.searchMode === 'demand') {
     const cfg = readConfig();
     const channelsList = parseKeywordQueue(cfg.telegramChannels);
     const demandKw = parseKeywordQueue(keywords || cfg.demandKeywords);
 
-    const [aiSettled, channelsRes, freelanceRes] = await Promise.all([
+    const [aiSettled, channelsRes, prozorroRes, freelanceRes] = await Promise.all([
       input.allowAi === false
         ? Promise.resolve({ ok: false as const, err: new Error('AI-пошук вимкнено в налаштуваннях бота.') })
         : discoverDemandSignals({ keywords: searchTerm, region }).then(
@@ -223,11 +305,20 @@ export async function runCombinedProspectSearch(input: {
             (err: unknown) => ({ ok: false as const, err })
           ),
       scanPublicTelegramChannels(channelsList, demandKw),
+      scanProzorroItTenders(demandKw),
       scanFreelancehuntProjects(demandKw),
     ]);
 
-    const feedProspects = [...channelsRes.prospects, ...freelanceRes.prospects];
-    const feedSources = [...channelsRes.sources, ...freelanceRes.sources];
+    const feedProspects = [
+      ...channelsRes.prospects,
+      ...prozorroRes.prospects,
+      ...freelanceRes.prospects,
+    ];
+    const feedSources = [
+      ...channelsRes.sources,
+      ...prozorroRes.sources,
+      ...freelanceRes.sources,
+    ];
 
     if (aiSettled.ok) {
       const merged = [...feedProspects, ...aiSettled.data.prospects];
@@ -246,9 +337,11 @@ export async function runCombinedProspectSearch(input: {
         engineLabel:
           channelsRes.prospects.length > 0
             ? 'Telegram Канал'
-            : freelanceRes.prospects.length > 0
-              ? 'Freelancehunt'
-              : 'Google Попит',
+            : prozorroRes.prospects.length > 0
+              ? 'Prozorro Тендер'
+              : freelanceRes.prospects.length > 0
+                ? 'Freelancehunt'
+                : 'Google Попит',
       };
     }
 
@@ -258,8 +351,13 @@ export async function runCombinedProspectSearch(input: {
         prospects: feedProspects,
         sources: feedSources,
         searchQueries: [],
-        aiWarning: `${friendlyError} Зараз показано реальні відкриті запити (Freelancehunt / Telegram-канали).`,
-        engineLabel: channelsRes.prospects.length > 0 ? 'Telegram Канал' : 'Freelancehunt',
+        aiWarning: `${friendlyError} Зараз показано відкриті запити (Prozorro / Freelancehunt / Telegram-канали).`,
+        engineLabel:
+          channelsRes.prospects.length > 0
+            ? 'Telegram Канал'
+            : prozorroRes.prospects.length > 0
+              ? 'Prozorro Тендер'
+              : 'Freelancehunt',
       };
     }
 
@@ -568,12 +666,13 @@ export async function runBotHunterCycle(
     const now = nowIso();
     let aiAlreadyFailed = false;
 
-    // 1) Demand Radar (public Telegram channels + Freelancehunt RSS + Google Search demand signals)
+    // 1) Demand Radar (public Telegram channels + Prozorro IT tenders + Freelancehunt RSS + Google Search demand signals)
     if (runDemand) {
       const demandKeywordsList = parseKeywordQueue(cfg.demandKeywords);
       const channelsList = parseKeywordQueue(cfg.telegramChannels);
-      const [channelsRes, freelanceRes] = await Promise.all([
+      const [channelsRes, prozorroRes, freelanceRes] = await Promise.all([
         scanPublicTelegramChannels(channelsList, demandKeywordsList),
+        scanProzorroItTenders(demandKeywordsList),
         scanFreelancehuntProjects(demandKeywordsList),
       ]);
 
@@ -587,6 +686,18 @@ export async function runBotHunterCycle(
           leadType: 'demand',
           sourceUrl: p.sourceUrl || p.website,
           sourceEngine: 'Telegram Канал',
+        });
+      }
+      for (const p of prozorroRes.prospects) {
+        collectedLeads.push({
+          ...p,
+          id: `bh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          queryUsed: p.matchedKeywords[0] || 'Prozorro',
+          regionUsed: p.address || 'Україна',
+          foundAt: now,
+          leadType: 'demand',
+          sourceUrl: p.sourceUrl || p.website,
+          sourceEngine: 'Prozorro Тендер',
         });
       }
       for (const p of freelanceRes.prospects) {

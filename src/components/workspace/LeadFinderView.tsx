@@ -52,7 +52,9 @@ interface BotHunterStoredLead extends Prospect {
     | 'Telegram Радар'
     | 'Telegram Канал'
     | 'Google Попит'
-    | 'Freelancehunt';
+    | 'Freelancehunt'
+    | 'Prozorro Тендер'
+    | 'Комбінований пошук';
 }
 
 interface BotHunterConfig {
@@ -202,7 +204,7 @@ export function LeadFinderView({
   const [activeTab, setActiveTab] = useState<'bot' | 'manual'>('bot');
 
   // Manual search state
-  const [manualSearchMode, setManualSearchMode] = useState<'business' | 'demand'>('demand');
+  const [manualSearchMode, setManualSearchMode] = useState<'both' | 'business' | 'demand'>('both');
   const [keywords, setKeywords] = useState('');
   const [city, setCity] = useState('Хмельницький');
   const [niche, setNiche] = useState<string>(ALL_CATEGORIES);
@@ -229,7 +231,7 @@ export function LeadFinderView({
   const [botSavingConfig, setBotSavingConfig] = useState(false);
   const [botRunningNow, setBotRunningNow] = useState(false);
   const [botClearing, setBotClearing] = useState(false);
-  const [botHunterMode, setBotHunterMode] = useState<HunterMode>('demand');
+  const [botHunterMode, setBotHunterMode] = useState<HunterMode>('both');
   const [botEnabled, setBotEnabled] = useState(false);
   const [botListenCommands, setBotListenCommands] = useState(true);
   const [botListenDemandChats, setBotListenDemandChats] = useState(true);
@@ -1448,6 +1450,17 @@ export function LeadFinderView({
               </span>
               <button
                 type="button"
+                onClick={() => setManualSearchMode('both')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer border ${
+                  manualSearchMode === 'both'
+                    ? 'bg-cyan-600 text-white border-cyan-600'
+                    : 'bg-slate-50 dark:bg-[#060A14] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                Усі джерела (бізнеси + запити)
+              </button>
+              <button
+                type="button"
                 onClick={() => setManualSearchMode('demand')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer border ${
                   manualSearchMode === 'demand'
@@ -1455,7 +1468,7 @@ export function LeadFinderView({
                     : 'bg-slate-50 dark:bg-[#060A14] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
                 }`}
               >
-                Хто шукає наші послуги (попит)
+                Лише запити (попит)
               </button>
               <button
                 type="button"
@@ -1466,12 +1479,12 @@ export function LeadFinderView({
                     : 'bg-slate-50 dark:bg-[#060A14] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
                 }`}
               >
-                Бізнес за словом і містом
+                Лише бізнеси за словом і містом
               </button>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-              <div className={manualSearchMode === 'business' ? 'md:col-span-5' : 'md:col-span-7'}>
+              <div className={manualSearchMode !== 'demand' ? 'md:col-span-5' : 'md:col-span-7'}>
                 <label
                   htmlFor="finder-keywords"
                   className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
@@ -1535,7 +1548,7 @@ export function LeadFinderView({
                 </div>
               </div>
 
-              {manualSearchMode === 'business' && (
+              {manualSearchMode !== 'demand' && (
                 <div className="md:col-span-2">
                   <label
                     htmlFor="finder-niche"
@@ -1575,7 +1588,12 @@ export function LeadFinderView({
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
                 Швидкі приклади:
               </span>
-              {(manualSearchMode === 'demand' ? QUICK_DEMAND_WORDS : QUICK_BUSINESS_WORDS).map(
+              {(manualSearchMode === 'demand'
+                ? QUICK_DEMAND_WORDS
+                : manualSearchMode === 'business'
+                  ? QUICK_BUSINESS_WORDS
+                  : [...QUICK_BUSINESS_WORDS.slice(0, 4), ...QUICK_DEMAND_WORDS.slice(0, 3)]
+              ).map(
                 (word) => {
                   const active = hasKeywordToken(keywords, word);
                   return (

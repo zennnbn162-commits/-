@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Calendar, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { Calendar, Image as ImageIcon, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { apiRequest, formatShortDate } from '../../lib/api';
+import { BannerGenerator, type BannerExternalSeed } from './BannerGenerator';
 import {
   createContentItem,
   deleteContentItem,
@@ -35,6 +36,7 @@ export function ContentStudioView({ token }: ContentStudioViewProps) {
 
   const [generating, setGenerating] = useState(false);
   const [pack, setPack] = useState<GeneratedPack | null>(null);
+  const [bannerSeed, setBannerSeed] = useState<BannerExternalSeed | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
@@ -335,14 +337,33 @@ export function ContentStudioView({ token }: ContentStudioViewProps) {
 
       {pack && (
         <div className="space-y-4">
-          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322]">
-            <div className="text-xs text-cyan-600 dark:text-cyan-400 font-semibold">Заголовок</div>
-            <div className="mt-1 text-lg font-bold text-slate-900 dark:text-white">
-              {pack.headline}
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="text-xs text-cyan-600 dark:text-cyan-400 font-semibold">Заголовок</div>
+              <div className="mt-1 text-lg font-bold text-slate-900 dark:text-white">
+                {pack.headline}
+              </div>
+              <div className="mt-2 text-xs font-mono text-slate-500 dark:text-slate-400">
+                {pack.hashtags}
+              </div>
             </div>
-            <div className="mt-2 text-xs font-mono text-slate-500 dark:text-slate-400">
-              {pack.hashtags}
-            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setBannerSeed({
+                  badge: 'NEXORA DIGITAL LAB',
+                  headline: pack.headline,
+                  subheadline: pack.adCopy.slice(0, 140),
+                  ctaText: 'Залишити заявку',
+                  hashtags: pack.hashtags,
+                  seedKey: Date.now(),
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold shrink-0 cursor-pointer"
+            >
+              <ImageIcon className="w-3.5 h-3.5" />
+              Перенести в генератор банерів
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -379,6 +400,8 @@ export function ContentStudioView({ token }: ContentStudioViewProps) {
           </div>
         </div>
       )}
+
+      <BannerGenerator token={token} externalSeed={bannerSeed} />
 
       {/* Content Calendar & Scheduler Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] overflow-hidden">

@@ -21,6 +21,7 @@ import {
   type FirebaseTokenVerifierLike,
 } from './server/security.ts';
 import {
+  generateBannerCopy,
   generateContentPack,
   runAiSalesAgent,
   runNexoraAssistant,
@@ -52,6 +53,7 @@ import {
   saveTikTokToken,
   sendTelegramMessage,
   testTelegramAdsGroup,
+  uploadBase64BannerToImgbb,
   verifyMetaToken,
   verifyTelegramBot,
   verifyTikTokToken,
@@ -239,7 +241,15 @@ export async function createNexoraApp(
     next();
   });
 
-  app.use(express.json({ limit: '512kb' }));
+  const defaultJsonParser = express.json({ limit: '512kb' });
+  const bannerUploadJsonParser = express.json({ limit: '4mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/integrations/imgbb/upload-base64') {
+      bannerUploadJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'NEXORA DIGITAL LAB', timestamp: nowIso() });
@@ -382,7 +392,9 @@ export async function createNexoraApp(
       300
     );
     const region = sanitizeText(req.body?.city || req.body?.region, 120) || 'Україна';
-    const searchMode = req.body?.searchMode === 'demand' ? 'demand' : 'business';
+    const rawMode = req.body?.searchMode;
+    const searchMode =
+      rawMode === 'demand' || rawMode === 'both' ? rawMode : 'business';
     if (!niche && !keywords) {
       res.status(400).json({
         error: 'Введіть слово або запит для пошуку (наприклад: стоматологія, квіти, потрібен телеграм-бот).',
@@ -551,6 +563,29 @@ export async function createNexoraApp(
     } catch (err) {
       res.status(502).json({
         error: redactSecrets(err instanceof Error ? err.message : 'Помилка AI Content Studio.'),
+      });
+    }
+  });
+
+  // AI Ad Banner Copy Generator (for Banner Studio)
+  app.post('/api/content/banner-copy', async (req, res) => {
+    const niche = sanitizeText(req.body?.niche, 180);
+    const offer =
+      sanitizeText(req.body?.offer, 260) || 'Автоматизація бізнесу, сайти та Telegram-боти під ключ';
+    const format = sanitizeText(req.body?.format, 20) || '1:1';
+    const targetAudience = sanitizeText(req.body?.targetAudience, 180);
+
+    if (!niche) {
+      res.status(400).json({ error: 'Вкажіть тему або нішу для тексту банера.' });
+      return;
+    }
+
+    try {
+      const copy = await generateBannerCopy({ niche, offer, format, targetAudience });
+      res.json(copy);
+    } catch (err) {
+      res.status(502).json({
+        error: formatGeminiError(err),
       });
     }
   });
@@ -863,6 +898,22 @@ export async function createNexoraApp(
       return;
     }
     res.json(result);
+  });
+
+  app.post('/api/integrations/imgbb/upload-base64', async (req, res) => {
+    const imageDataUrl =
+      typeof req.body?.imageDataUrl === 'string' ? req.body.imageDataUrl.trim() : '';
+    const fileName = sanitizeText(req.body?.fileName, 60) || 'nexora-banner';
+    if (!imageDataUrl) {
+      res.status(400).json({ error: 'Не передано зображення для завантаження в CDN.' });
+      return;
+    }
+    const uploaded = await uploadBase64BannerToImgbb(imageDataUrl, fileName);
+    if (!uploaded.ok) {
+      res.status(400).json({ error: uploaded.error || 'Не вдалося завантажити банер в ImgBB CDN.' });
+      return;
+    }
+    res.json({ ok: true, url: uploaded.url });
   });
 
   // --- Automated Billboard Autopilot ---

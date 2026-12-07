@@ -777,3 +777,86 @@ export async function runNexoraAssistant(input: {
   });
   return response.text || 'Відповідь не сформовано.';
 }
+
+export interface BannerCopyOutput {
+  badge: string;
+  headline: string;
+  subheadline: string;
+  bullets: string[];
+  ctaText: string;
+  hashtags: string;
+}
+
+export async function generateBannerCopy(input: {
+  niche: string;
+  offer: string;
+  format: string;
+  targetAudience?: string;
+}): Promise<BannerCopyOutput> {
+  const ai = getAiClient();
+  const prompt = `Ти — креативний директор NEXORA DIGITAL LAB. Створи лаконічний, висококонверсійний текст для рекламного банера формату ${input.format} українською мовою.
+Текст має легко читатися з екрану телефону за 2 секунди — без води, штампів та вигаданих гарантій.
+
+Напрям / Тема: ${input.niche}
+Ключова пропозиція: ${input.offer}
+Цільова аудиторія: ${input.targetAudience || 'Підприємці та власники бізнесу в Україні'}`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          badge: { type: Type.STRING, description: 'Короткий бейдж зверху (2-4 слова).' },
+          headline: { type: Type.STRING, description: 'Потужний заголовок для банера (4-8 слів).' },
+          subheadline: { type: Type.STRING, description: 'Короткий підзаголовок з цінністю (8-15 слів).' },
+          bullets: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Рівно 3 короткі переваги по 3-6 слів кожна.',
+          },
+          ctaText: { type: Type.STRING, description: 'Текст кнопки дії (2-3 слова).' },
+          hashtags: { type: Type.STRING, description: '4-5 хештегів через пробіл.' },
+        },
+        required: ['badge', 'headline', 'subheadline', 'bullets', 'ctaText', 'hashtags'],
+      },
+    },
+  });
+
+  const parsed = parseJsonObject((response.text ?? '{}').trim());
+  const bullets = Array.isArray(parsed.bullets)
+    ? parsed.bullets
+        .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+        .map((b) => b.trim().slice(0, 60))
+        .slice(0, 3)
+    : [];
+
+  return {
+    badge:
+      typeof parsed.badge === 'string' && parsed.badge.trim()
+        ? parsed.badge.trim().slice(0, 48)
+        : 'NEXORA DIGITAL LAB',
+    headline:
+      typeof parsed.headline === 'string' && parsed.headline.trim()
+        ? parsed.headline.trim().slice(0, 90)
+        : input.niche,
+    subheadline:
+      typeof parsed.subheadline === 'string' && parsed.subheadline.trim()
+        ? parsed.subheadline.trim().slice(0, 160)
+        : input.offer,
+    bullets:
+      bullets.length > 0
+        ? bullets
+        : ['Запуск за 5–10 днів', 'Інтеграція з CRM та Telegram', 'Прозорий розрахунок під нішу'],
+    ctaText:
+      typeof parsed.ctaText === 'string' && parsed.ctaText.trim()
+        ? parsed.ctaText.trim().slice(0, 32)
+        : 'Залишити заявку',
+    hashtags:
+      typeof parsed.hashtags === 'string' && parsed.hashtags.trim()
+        ? parsed.hashtags.trim().slice(0, 140)
+        : '#nexora #автоматизація #бізнес #crm',
+  };
+}

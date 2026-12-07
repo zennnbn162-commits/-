@@ -907,6 +907,8 @@ test('Integrations endpoints protect all routes with Firebase auth and never mas
       ['POST', '/api/integrations/instagram/test'],
       ['POST', '/api/integrations/tiktok/test'],
       ['POST', '/api/integrations/marketing/publish'],
+      ['POST', '/api/integrations/imgbb/upload-base64'],
+      ['POST', '/api/content/banner-copy'],
     ] as const) {
       const r = await fetch(`${testBaseUrl}${endpoint}`, {
         method,

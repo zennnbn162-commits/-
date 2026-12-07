@@ -1354,6 +1354,65 @@ export async function resolveOrUploadPublicBannerUrl(assetPath: string): Promise
   }
 }
 
+export async function uploadBase64BannerToImgbb(
+  dataUrlOrBase64: string,
+  fileName = 'nexora-banner'
+): Promise<{ ok: boolean; url?: string; error?: string }> {
+  const imgbb = resolveImgbbApiKey();
+  if (!imgbb.key) {
+    return {
+      ok: false,
+      error:
+        'Щоб завантажити згенерований банер у хмарний CDN і підставити в пост, додайте безкоштовний ImgBB API Key у панелі «Автоматизований Білборд» (або використайте кнопку завантаження JPG/PNG на пристрій).',
+    };
+  }
+
+  const raw = dataUrlOrBase64.trim();
+  const match = raw.match(/^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+  const base64Payload = match ? match[1] : /^[A-Za-z0-9+/=]+$/.test(raw) ? raw : '';
+  if (!base64Payload || base64Payload.length < 100 || base64Payload.length > 4_000_000) {
+    return {
+      ok: false,
+      error: 'Некоректний або завеликий файл зображення (допустимо PNG/JPG до 3 МБ).',
+    };
+  }
+
+  const cleanName = fileName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'nexora-banner';
+
+  try {
+    const form = new FormData();
+    form.append('key', imgbb.key);
+    form.append('image', base64Payload);
+    form.append('name', cleanName);
+
+    const res = await fetch('https://api.imgbb.com/1/upload', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = (await res.json()) as {
+      success?: boolean;
+      data?: { url?: string; image?: { url?: string } };
+      error?: { message?: string };
+    };
+    const publicUrl = data.data?.image?.url || data.data?.url || '';
+    if (!res.ok || !data.success || !/^https:\/\//i.test(publicUrl)) {
+      return {
+        ok: false,
+        error: data.error?.message || 'ImgBB API відхилив завантаження банера.',
+      };
+    }
+    return { ok: true, url: publicUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      error: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка завантаження банера на ImgBB.'
+      ),
+    };
+  }
+}
+
 export function getIntegrationsStatus() {
   const tg = resolveTelegramConfig();
   const meta = resolveMetaConfig();
