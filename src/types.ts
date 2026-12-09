@@ -318,3 +318,42 @@ export interface BillboardAutopilotStatus {
   slotsCount: number;
 }
 
+export interface LeadAutomationExecutionItem {
+  ruleId: string;
+  ruleName?: string;
+  actionType?: string;
+  status: string;
+  detail: string;
+}
+
+export interface LeadWorkflowResponse {
+  ok: boolean;
+  id: string;
+  leadSaved: boolean;
+  telegramSent: boolean;
+  telegramError?: string;
+  crmAutomationOk: boolean;
+  crmError?: string;
+  automationResults: LeadAutomationExecutionItem[];
+  deduplicated?: boolean;
+  sent?: boolean;
+  message: string;
+  lead?: LeadItem;
+}
+
+export interface CascadeDeleteLeadResponse {
+  ok: boolean;
+  leadId: string;
+  deletedInteractions: number;
+  deletedInvoices: number;
+  leadDeleted: boolean;
+  message: string;
+}
+
+export interface SafeDeleteInvoiceResponse {
+  ok: boolean;
+  invoiceId: string;
+  leadId?: string;
+  message: string;
+}
+

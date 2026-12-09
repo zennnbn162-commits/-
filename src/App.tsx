@@ -8,8 +8,8 @@ import { onIdTokenChanged, signOut, type User } from 'firebase/auth';
 import { AuthGate } from './components/AuthGate';
 import { PublicStudio } from './components/PublicStudio';
 import { WorkspaceShell } from './components/WorkspaceShell';
-import { ADMIN_EMAIL, auth } from './firebase';
-import { setTokenProvider, setUnauthorizedHandler } from './lib/api';
+import { ADMIN_EMAIL, auth, getOptionalAppCheckHeader } from './firebase';
+import { setAppCheckHeaderProvider, setTokenProvider, setUnauthorizedHandler } from './lib/api';
 import { ensureInitialDataBootstrapped } from './lib/firestoreStore';
 
 export default function App() {
@@ -36,6 +36,8 @@ export default function App() {
       }
       return freshToken;
     });
+
+    setAppCheckHeaderProvider(getOptionalAppCheckHeader);
 
     setUnauthorizedHandler((reason?: string) => {
       setSessionNotice(
@@ -84,6 +86,7 @@ export default function App() {
 
     return () => {
       unsubscribe();
+      setAppCheckHeaderProvider(null);
       setTokenProvider(null);
       setUnauthorizedHandler(null);
     };

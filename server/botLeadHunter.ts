@@ -3,16 +3,21 @@ import {
   discoverPublicProspects,
   type DiscoveredProspect,
 } from './ai.ts';
-import { getSetting, nowIso, setSetting } from './db.ts';
+import { nowIso } from './db.ts';
 import {
   matchNexoraDemand,
   scanFreelancehuntProjects,
   scanProzorroItTenders,
   scanPublicTelegramChannels,
 } from './demandMatcher.ts';
+import { httpRequest } from './httpClient.ts';
 import { resolveTelegramConfig, sendTelegramMessage } from './integrations.ts';
 import { searchOpenStreetMapBusinesses } from './osmSearch.ts';
 import { redactSecrets } from './security.ts';
+import { stateStore } from './stateStore.ts';
+
+const getSetting = (key: string) => stateStore.getSetting(key);
+const setSetting = (key: string, value: string) => stateStore.setSetting(key, value);
 
 export type HunterMode = 'demand' | 'business' | 'both';
 
@@ -93,8 +98,6 @@ const DEFAULT_CONFIG: BotHunterConfig = {
   totalFoundCount: 0,
 };
 
-let schedulerHandle: ReturnType<typeof setInterval> | null = null;
-let commandPollHandle: ReturnType<typeof setInterval> | null = null;
 let cycleRunning = false;
 let pollingTelegram = false;
 
@@ -443,11 +446,15 @@ export async function getTelegramBotDiagnostics(forceRefresh = false): Promise<T
 
   try {
     const [meRes, whRes] = await Promise.all([
-      fetch(`https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getMe`, {
-        signal: AbortSignal.timeout(5000),
+      httpRequest(`https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getMe`, {
+        timeoutMs: 5000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.getMe',
       }),
-      fetch(`https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getWebhookInfo`, {
-        signal: AbortSignal.timeout(5000),
+      httpRequest(`https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getWebhookInfo`, {
+        timeoutMs: 5000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.getWebhookInfo',
       }),
     ]);
 
@@ -485,9 +492,14 @@ export async function clearTelegramBotWebhook(): Promise<{ ok: boolean; error?: 
   const tg = resolveTelegramConfig();
   if (!tg.token) return { ok: false, error: 'Telegram токен не підключено.' };
   try {
-    const res = await fetch(
+    const res = await httpRequest(
       `https://api.telegram.org/bot${encodeURIComponent(tg.token)}/deleteWebhook?drop_pending_updates=false`,
-      { method: 'POST', signal: AbortSignal.timeout(6000) }
+      {
+        method: 'POST',
+        timeoutMs: 6000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.deleteWebhook',
+      }
     );
     const data = (await res.json()) as { ok?: boolean; description?: string };
     cachedTgDiag = null;
@@ -1044,7 +1056,7 @@ function captureDemandFromTelegramMessage(
   };
 }
 
-async function pollTelegramBotCommands(): Promise<void> {
+export async function pollTelegramBotCommands(): Promise<void> {
   if (pollingTelegram) return;
   const cfg = readConfig();
   if (!cfg.listenTelegramCommands && !cfg.listenDemandChats) return;
@@ -1056,11 +1068,13 @@ async function pollTelegramBotCommands(): Promise<void> {
   try {
     const storedOffset = Number(getSetting(TG_OFFSET_KEY) || '0');
     const offsetParam = Number.isFinite(storedOffset) && storedOffset > 0 ? `&offset=${storedOffset}` : '';
-    const res = await fetch(
+    const res = await httpRequest(
       `https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getUpdates?limit=25&timeout=0${offsetParam}`,
       {
         method: 'GET',
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.poll_updates',
       }
     );
     if (!res.ok) return;
@@ -1181,22 +1195,10 @@ async function pollTelegramBotCommands(): Promise<void> {
   }
 }
 
-export function startBotHunterScheduler(): void {
-  if (!schedulerHandle) {
-    schedulerHandle = setInterval(() => {
-      const cfg = readConfig();
-      if (!cfg.enabled || cycleRunning) return;
-      const now = Date.now();
-      const due = cfg.nextRunAt ? Date.parse(cfg.nextRunAt) : 0;
-      if (!due || Number.isNaN(due) || now >= due) {
-        void runBotHunterCycle('schedule');
-      }
-    }, 60_000);
-  }
-
-  if (!commandPollHandle) {
-    commandPollHandle = setInterval(() => {
-      void pollTelegramBotCommands();
-    }, 15_000);
-  }
+export function isBotHunterCycleDue(): boolean {
+  const cfg = readConfig();
+  if (!cfg.enabled || cycleRunning) return false;
+  const now = Date.now();
+  const due = cfg.nextRunAt ? Date.parse(cfg.nextRunAt) : 0;
+  return !due || Number.isNaN(due) || now >= due;
 }

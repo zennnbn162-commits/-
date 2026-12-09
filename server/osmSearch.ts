@@ -1,5 +1,5 @@
 import type { DiscoveredProspect } from './ai.ts';
-import { safeFetchWithRedirects } from './security.ts';
+import { httpRequest } from './httpClient.ts';
 
 interface PhotonFeature {
   properties?: {
@@ -99,16 +99,16 @@ async function extractPublicWebsiteContacts(rawWebsite: string): Promise<Extract
   const cleanUrl = rawWebsite.trim();
   if (!/^https?:\/\//i.test(cleanUrl)) return {};
   try {
-    const res = await safeFetchWithRedirects(
-      cleanUrl,
-      {
-        headers: {
-          'User-Agent': 'NEXORA-ContactEnricher/1.0',
-          Accept: 'text/html',
-        },
+    const res = await httpRequest(cleanUrl, {
+      headers: {
+        'User-Agent': 'NEXORA-ContactEnricher/1.0',
+        Accept: 'text/html',
       },
-      { httpsOnly: false, maxRedirects: 2, timeoutMs: 3200 }
-    );
+      httpsOnly: false,
+      maxRedirects: 2,
+      timeoutMs: 3200,
+      operation: 'osm.website_enrich',
+    });
     if (!res.ok) return {};
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (contentType && !contentType.includes('text/html') && !contentType.includes('xhtml')) {
@@ -177,11 +177,13 @@ async function fetchOsmTags(
   osmId: number
 ): Promise<Record<string, string>> {
   try {
-    const res = await fetch(
+    const res = await httpRequest(
       `https://api.openstreetmap.org/api/0.6/${osmType}/${osmId}.json`,
       {
         headers: { 'User-Agent': 'nexora-digital-lab/1.0' },
-        signal: AbortSignal.timeout(3500),
+        timeoutMs: 3500,
+        allowedHosts: ['api.openstreetmap.org'],
+        operation: 'osm.tags',
       }
     );
     if (!res.ok) return {};
@@ -217,9 +219,11 @@ export async function searchOpenStreetMapBusinesses(input: {
 
   let features: PhotonFeature[] = [];
   try {
-    const res = await fetch(url, {
+    const res = await httpRequest(url, {
       headers: { 'User-Agent': 'nexora-digital-lab/1.0' },
-      signal: AbortSignal.timeout(6000),
+      timeoutMs: 6000,
+      allowedHosts: ['photon.komoot.io'],
+      operation: 'osm.photon',
     });
     if (!res.ok) return { prospects: [], sources: [] };
     const data = (await res.json()) as { features?: PhotonFeature[] };

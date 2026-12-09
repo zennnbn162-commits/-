@@ -2,21 +2,136 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { logWarn } from './logger.ts';
 
-const DATA_DIR = process.env.NEXORA_DATA_DIR
-  ? path.resolve(process.env.NEXORA_DATA_DIR)
-  : path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+function getDataDir(): string {
+  return process.env.NEXORA_DATA_DIR
+    ? path.resolve(process.env.NEXORA_DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
 }
 
-const DB_PATH = path.join(DATA_DIR, 'nexora.db');
-export const db = new DatabaseSync(DB_PATH);
+export function isSqliteDisabledByManagedPolicy(): boolean {
+  if (process.env.ALLOW_SQLITE_FALLBACK === 'true') return false;
+  return (
+    process.env.REQUIRE_MANAGED_STORE === 'true' ||
+    Boolean(process.env.REDIS_URL?.trim())
+  );
+}
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+let sqliteInstance: DatabaseSync | null = null;
+let sqliteSeeded = false;
 
-db.exec(`
+export function isSqliteOpened(): boolean {
+  return sqliteInstance !== null;
+}
+
+export function closeSqliteDb(): void {
+  if (sqliteInstance) {
+    try {
+      sqliteInstance.close();
+    } catch {
+      // ignore close errors
+    }
+    sqliteInstance = null;
+    sqliteSeeded = false;
+  }
+}
+
+export function isForbiddenPlaintextSettingKey(key: string): boolean {
+  const clean = key.trim().toLowerCase();
+  if (!clean || clean.endsWith('_enc') || clean.endsWith('_masked')) return false;
+  if (
+    clean.endsWith('_verified_at') ||
+    clean.endsWith('_verified_chat_id') ||
+    clean.endsWith('_chat_id') ||
+    clean.endsWith('_enabled') ||
+    clean.endsWith('_status')
+  ) {
+    return false;
+  }
+  return (
+    /(^|_)(token|secret|api_key|apikey|password|passcode|master_key|private_key)$/.test(clean) ||
+    clean === 'encryption_master_key' ||
+    clean === 'session_secret'
+  );
+}
+
+export function looksLikeRawSecretValue(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  // Already encrypted aes-256-gcm format (iv:tag:cipher or v2:iv:tag:cipher)
+  if (/^(?:v2:)?[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/i.test(trimmed)) {
+    return false;
+  }
+  if (/^\d{7,12}:[A-Za-z0-9_-]{20,}$/.test(trimmed)) return true; // Telegram bot token
+  if (/^AIza[0-9A-Za-z_-]{25,}$/.test(trimmed)) return true; // Google API key
+  if (/^EAA[0-9A-Za-z]{20,}$/.test(trimmed)) return true; // Meta access token
+  if (/^(?:act|tiktok|sk|ghp)_[A-Za-z0-9_-]{20,}$/.test(trimmed)) return true;
+  return false;
+}
+
+export function assertNoPlaintextSecretSetting(key: string, value: string): void {
+  if (value !== '' && isForbiddenPlaintextSettingKey(key)) {
+    throw new Error(
+      `Заборонено зберігати відкритий секрет у налаштуванні "${key}". Використовуйте шифрований ключ *_enc.`
+    );
+  }
+  if (!key.endsWith('_enc') && looksLikeRawSecretValue(value)) {
+    throw new Error(
+      `Виявлено спробу запису нешифрованого токена/ключа у "${key}". Використовуйте encryptSecret().`
+    );
+  }
+}
+
+export interface StateStoreBridge {
+  getSetting: (key: string) => string | null;
+  setSetting: (key: string, value: string) => void;
+  consumeRateLimit: (key: string, maxRequests: number, windowMs: number) => RateLimitDecision;
+  registerDeduplication: (keyHash: string, ttlMs: number) => boolean;
+  createOAuthStateRecord: (record: StoredOAuthState) => void;
+  consumeOAuthStartTicket: (
+    startTicket: string,
+    provider: 'meta' | 'tiktok'
+  ) => {
+    state: string;
+    redirectUri: string;
+    authUrl: string;
+    codeVerifier: string;
+    initiatorUid: string;
+    sessionHash: string;
+    expiresAt: number;
+  } | null;
+  consumeOAuthStateRecord: (
+    state: string,
+    provider: 'meta' | 'tiktok'
+  ) => StoredOAuthState | null;
+}
+
+let activeBridge: StateStoreBridge | null = null;
+
+export function registerStateStoreBridge(bridge: StateStoreBridge | null): void {
+  activeBridge = bridge;
+}
+
+export function getSqliteDb(): DatabaseSync {
+  if (sqliteInstance) return sqliteInstance;
+
+  if (isSqliteDisabledByManagedPolicy()) {
+    throw new Error(
+      'Локальний SQLite вимкнено політикою керованого сховища (REQUIRE_MANAGED_STORE=true або активний REDIS_URL).'
+    );
+  }
+
+  const dataDir = getDataDir();
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const dbPath = path.join(dataDir, 'nexora.db');
+  const instance = new DatabaseSync(dbPath);
+  instance.exec('PRAGMA journal_mode = WAL;');
+  instance.exec('PRAGMA foreign_keys = ON;');
+
+  instance.exec(`
   CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -192,7 +307,48 @@ db.exec(`
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
   );
-`);
+  `);
+
+  sqliteInstance = instance;
+  if (!sqliteSeeded) {
+    sqliteSeeded = true;
+    seedCatalogAndRules(instance);
+    const scrubbed = auditAndScrubPlaintextSecretsInSqlite(instance);
+    if (scrubbed > 0) {
+      logWarn('db.secrets', `Видалено або заблоковано відкриті секрети у SQLite app_settings (${scrubbed}).`);
+    }
+  }
+  return instance;
+}
+
+export const db: DatabaseSync = new Proxy({} as DatabaseSync, {
+  get(_target, prop) {
+    if (prop === 'close') {
+      return () => closeSqliteDb();
+    }
+    const instance = getSqliteDb();
+    const val = Reflect.get(instance, prop, instance);
+    return typeof val === 'function' ? val.bind(instance) : val;
+  },
+});
+
+export function auditAndScrubPlaintextSecretsInSqlite(instance?: DatabaseSync): number {
+  const target = instance || sqliteInstance;
+  if (!target) return 0;
+  const rows = target.prepare('SELECT key, value FROM app_settings').all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  let scrubbed = 0;
+  const delStmt = target.prepare('DELETE FROM app_settings WHERE key = ?');
+  for (const row of rows) {
+    if ((row.value && isForbiddenPlaintextSettingKey(row.key)) || (!row.key.endsWith('_enc') && looksLikeRawSecretValue(row.value))) {
+      delStmt.run(row.key);
+      scrubbed++;
+    }
+  }
+  return scrubbed;
+}
 
 export const LEAD_STATUSES = [
   'Новий',
@@ -211,19 +367,38 @@ export function newId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
 }
 
-export function getSetting(key: string): string | null {
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
+export function sqliteGetSetting(key: string): string | null {
+  const instance = getSqliteDb();
+  const row = instance.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
     | { value: string }
     | undefined;
   return row ? row.value : null;
 }
 
+export function sqliteSetSetting(key: string, value: string): void {
+  assertNoPlaintextSecretSetting(key, value);
+  const instance = getSqliteDb();
+  instance
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .run(key, value, nowIso());
+}
+
+export function getSetting(key: string): string | null {
+  if (activeBridge) return activeBridge.getSetting(key);
+  return sqliteGetSetting(key);
+}
+
 export function setSetting(key: string, value: string): void {
-  db.prepare(
-    `INSERT INTO app_settings (key, value, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-  ).run(key, value, nowIso());
+  assertNoPlaintextSecretSetting(key, value);
+  if (activeBridge) {
+    activeBridge.setSetting(key, value);
+    return;
+  }
+  sqliteSetSetting(key, value);
 }
 
 export interface RateLimitDecision {
@@ -232,29 +407,33 @@ export interface RateLimitDecision {
   retryAfterSec: number;
 }
 
-export function consumeRateLimit(
+export function sqliteConsumeRateLimit(
   key: string,
   maxRequests: number,
   windowMs: number
 ): RateLimitDecision {
+  const instance = getSqliteDb();
   const now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
+  instance.exec('BEGIN IMMEDIATE');
   try {
-    // Periodic opportunistic pruning to keep table compact
     if (Math.random() < 0.05) {
-      db.prepare('DELETE FROM rate_limits WHERE window_start < ?').run(now - Math.max(windowMs * 4, 3_600_000));
+      instance
+        .prepare('DELETE FROM rate_limits WHERE window_start < ?')
+        .run(now - Math.max(windowMs * 4, 3_600_000));
     }
-    const existing = db
+    const existing = instance
       .prepare('SELECT window_start, count FROM rate_limits WHERE key = ?')
       .get(key) as { window_start: number; count: number } | undefined;
 
     if (!existing || now - existing.window_start >= windowMs) {
-      db.prepare(
-        `INSERT INTO rate_limits (key, window_start, count)
-         VALUES (?, ?, 1)
-         ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = 1`
-      ).run(key, now);
-      db.exec('COMMIT');
+      instance
+        .prepare(
+          `INSERT INTO rate_limits (key, window_start, count)
+           VALUES (?, ?, 1)
+           ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = 1`
+        )
+        .run(key, now);
+      instance.exec('COMMIT');
       return {
         allowed: true,
         remaining: Math.max(0, maxRequests - 1),
@@ -264,7 +443,7 @@ export function consumeRateLimit(
 
     if (existing.count >= maxRequests) {
       const retryAfterMs = Math.max(1000, windowMs - (now - existing.window_start));
-      db.exec('COMMIT');
+      instance.exec('COMMIT');
       return {
         allowed: false,
         remaining: 0,
@@ -273,8 +452,8 @@ export function consumeRateLimit(
     }
 
     const nextCount = existing.count + 1;
-    db.prepare('UPDATE rate_limits SET count = ? WHERE key = ?').run(nextCount, key);
-    db.exec('COMMIT');
+    instance.prepare('UPDATE rate_limits SET count = ? WHERE key = ?').run(nextCount, key);
+    instance.exec('COMMIT');
     return {
       allowed: true,
       remaining: Math.max(0, maxRequests - nextCount),
@@ -282,7 +461,48 @@ export function consumeRateLimit(
     };
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      instance.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function consumeRateLimit(
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): RateLimitDecision {
+  if (activeBridge) return activeBridge.consumeRateLimit(key, maxRequests, windowMs);
+  return sqliteConsumeRateLimit(key, maxRequests, windowMs);
+}
+
+export function sqliteRegisterDeduplication(keyHash: string, ttlMs: number): boolean {
+  const instance = getSqliteDb();
+  const now = Date.now();
+  instance.exec('BEGIN IMMEDIATE');
+  try {
+    instance.prepare('DELETE FROM inquiry_dedup WHERE expires_at <= ?').run(now);
+    const existing = instance
+      .prepare('SELECT expires_at FROM inquiry_dedup WHERE key_hash = ?')
+      .get(keyHash) as { expires_at: number } | undefined;
+    if (existing && existing.expires_at > now) {
+      instance.exec('COMMIT');
+      return false;
+    }
+    instance
+      .prepare(
+        `INSERT INTO inquiry_dedup (key_hash, expires_at)
+         VALUES (?, ?)
+         ON CONFLICT(key_hash) DO UPDATE SET expires_at = excluded.expires_at`
+      )
+      .run(keyHash, now + ttlMs);
+    instance.exec('COMMIT');
+    return true;
+  } catch (err) {
+    try {
+      instance.exec('ROLLBACK');
     } catch {
       // ignore rollback error
     }
@@ -291,32 +511,8 @@ export function consumeRateLimit(
 }
 
 export function registerDeduplication(keyHash: string, ttlMs: number): boolean {
-  const now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    db.prepare('DELETE FROM inquiry_dedup WHERE expires_at <= ?').run(now);
-    const existing = db
-      .prepare('SELECT expires_at FROM inquiry_dedup WHERE key_hash = ?')
-      .get(keyHash) as { expires_at: number } | undefined;
-    if (existing && existing.expires_at > now) {
-      db.exec('COMMIT');
-      return false;
-    }
-    db.prepare(
-      `INSERT INTO inquiry_dedup (key_hash, expires_at)
-       VALUES (?, ?)
-       ON CONFLICT(key_hash) DO UPDATE SET expires_at = excluded.expires_at`
-    ).run(keyHash, now + ttlMs);
-    db.exec('COMMIT');
-    return true;
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback error
-    }
-    throw err;
-  }
+  if (activeBridge) return activeBridge.registerDeduplication(keyHash, ttlMs);
+  return sqliteRegisterDeduplication(keyHash, ttlMs);
 }
 
 export interface StoredOAuthState {
@@ -332,33 +528,107 @@ export interface StoredOAuthState {
   expiresAt: number;
 }
 
-export function createOAuthStateRecord(record: StoredOAuthState): void {
+export function sqliteCreateOAuthStateRecord(record: StoredOAuthState): void {
+  const instance = getSqliteDb();
   const now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
+  instance.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
-    db.prepare(
-      `INSERT INTO oauth_states (
-         state, start_ticket, ticket_used, provider, redirect_uri, target_origin,
-         auth_url, code_verifier, initiator_uid, session_hash, expires_at, created_at
-       ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      record.state,
-      record.startTicket,
-      record.provider,
-      record.redirectUri,
-      record.targetOrigin,
-      record.authUrl,
-      record.codeVerifier,
-      record.initiatorUid,
-      record.sessionHash,
-      record.expiresAt,
-      now
-    );
-    db.exec('COMMIT');
+    instance.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
+    instance
+      .prepare(
+        `INSERT INTO oauth_states (
+           state, start_ticket, ticket_used, provider, redirect_uri, target_origin,
+           auth_url, code_verifier, initiator_uid, session_hash, expires_at, created_at
+         ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.state,
+        record.startTicket,
+        record.provider,
+        record.redirectUri,
+        record.targetOrigin,
+        record.authUrl,
+        record.codeVerifier,
+        record.initiatorUid,
+        record.sessionHash,
+        record.expiresAt,
+        now
+      );
+    instance.exec('COMMIT');
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      instance.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export function createOAuthStateRecord(record: StoredOAuthState): void {
+  if (activeBridge) {
+    activeBridge.createOAuthStateRecord(record);
+    return;
+  }
+  sqliteCreateOAuthStateRecord(record);
+}
+
+export function sqliteConsumeOAuthStartTicket(
+  startTicket: string,
+  provider: 'meta' | 'tiktok'
+): {
+  state: string;
+  redirectUri: string;
+  authUrl: string;
+  codeVerifier: string;
+  initiatorUid: string;
+  sessionHash: string;
+  expiresAt: number;
+} | null {
+  if (!startTicket) return null;
+  const instance = getSqliteDb();
+  const now = Date.now();
+  instance.exec('BEGIN IMMEDIATE');
+  try {
+    instance.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
+    const row = instance
+      .prepare(
+        `SELECT state, ticket_used, provider, redirect_uri, auth_url, code_verifier, initiator_uid, session_hash, expires_at
+         FROM oauth_states WHERE start_ticket = ?`
+      )
+      .get(startTicket) as
+      | {
+          state: string;
+          ticket_used: number;
+          provider: string;
+          redirect_uri: string;
+          auth_url: string;
+          code_verifier: string;
+          initiator_uid: string;
+          session_hash: string;
+          expires_at: number;
+        }
+      | undefined;
+    if (!row || row.ticket_used !== 0 || row.provider !== provider || row.expires_at <= now || !row.auth_url) {
+      instance.exec('COMMIT');
+      return null;
+    }
+    instance
+      .prepare('UPDATE oauth_states SET ticket_used = 1, start_ticket = ? WHERE state = ?')
+      .run('', row.state);
+    instance.exec('COMMIT');
+    return {
+      state: row.state,
+      redirectUri: row.redirect_uri,
+      authUrl: row.auth_url,
+      codeVerifier: row.code_verifier,
+      initiatorUid: row.initiator_uid,
+      sessionHash: row.session_hash,
+      expiresAt: row.expires_at,
+    };
+  } catch (err) {
+    try {
+      instance.exec('ROLLBACK');
     } catch {
       // ignore rollback error
     }
@@ -378,67 +648,21 @@ export function consumeOAuthStartTicket(
   sessionHash: string;
   expiresAt: number;
 } | null {
-  if (!startTicket) return null;
-  const now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
-    const row = db
-      .prepare(
-        `SELECT state, ticket_used, provider, redirect_uri, auth_url, code_verifier, initiator_uid, session_hash, expires_at
-         FROM oauth_states WHERE start_ticket = ?`
-      )
-      .get(startTicket) as
-      | {
-          state: string;
-          ticket_used: number;
-          provider: string;
-          redirect_uri: string;
-          auth_url: string;
-          code_verifier: string;
-          initiator_uid: string;
-          session_hash: string;
-          expires_at: number;
-        }
-      | undefined;
-    if (!row || row.ticket_used !== 0 || row.provider !== provider || row.expires_at <= now || !row.auth_url) {
-      db.exec('COMMIT');
-      return null;
-    }
-    db.prepare('UPDATE oauth_states SET ticket_used = 1, start_ticket = ? WHERE state = ?').run(
-      '',
-      row.state
-    );
-    db.exec('COMMIT');
-    return {
-      state: row.state,
-      redirectUri: row.redirect_uri,
-      authUrl: row.auth_url,
-      codeVerifier: row.code_verifier,
-      initiatorUid: row.initiator_uid,
-      sessionHash: row.session_hash,
-      expiresAt: row.expires_at,
-    };
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback error
-    }
-    throw err;
-  }
+  if (activeBridge) return activeBridge.consumeOAuthStartTicket(startTicket, provider);
+  return sqliteConsumeOAuthStartTicket(startTicket, provider);
 }
 
-export function consumeOAuthStateRecord(
+export function sqliteConsumeOAuthStateRecord(
   state: string,
   provider: 'meta' | 'tiktok'
 ): StoredOAuthState | null {
   if (!state) return null;
+  const instance = getSqliteDb();
   const now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
+  instance.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
-    const row = db
+    instance.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(now);
+    const row = instance
       .prepare(
         `SELECT state, start_ticket, provider, redirect_uri, target_origin, auth_url, code_verifier, initiator_uid, session_hash, expires_at
          FROM oauth_states WHERE state = ?`
@@ -460,14 +684,14 @@ export function consumeOAuthStateRecord(
 
     if (!row || row.provider !== provider || row.expires_at <= now) {
       if (row) {
-        db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
+        instance.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
       }
-      db.exec('COMMIT');
+      instance.exec('COMMIT');
       return null;
     }
 
-    db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
-    db.exec('COMMIT');
+    instance.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
+    instance.exec('COMMIT');
     return {
       state: row.state,
       startTicket: row.start_ticket,
@@ -482,7 +706,7 @@ export function consumeOAuthStateRecord(
     };
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      instance.exec('ROLLBACK');
     } catch {
       // ignore rollback error
     }
@@ -490,28 +714,36 @@ export function consumeOAuthStateRecord(
   }
 }
 
-function ensureServicesColumns(): void {
-  const cols = db.prepare('PRAGMA table_info(services)').all() as Array<{ name: string }>;
+export function consumeOAuthStateRecord(
+  state: string,
+  provider: 'meta' | 'tiktok'
+): StoredOAuthState | null {
+  if (activeBridge) return activeBridge.consumeOAuthStateRecord(state, provider);
+  return sqliteConsumeOAuthStateRecord(state, provider);
+}
+
+function ensureServicesColumns(instance: DatabaseSync): void {
+  const cols = instance.prepare('PRAGMA table_info(services)').all() as Array<{ name: string }>;
   const existing = new Set(cols.map((c) => c.name));
   if (!existing.has('client_problem')) {
-    db.exec("ALTER TABLE services ADD COLUMN client_problem TEXT NOT NULL DEFAULT ''");
+    instance.exec("ALTER TABLE services ADD COLUMN client_problem TEXT NOT NULL DEFAULT ''");
   }
   if (!existing.has('timeline')) {
-    db.exec("ALTER TABLE services ADD COLUMN timeline TEXT NOT NULL DEFAULT ''");
+    instance.exec("ALTER TABLE services ADD COLUMN timeline TEXT NOT NULL DEFAULT ''");
   }
   if (!existing.has('proposal_template')) {
-    db.exec("ALTER TABLE services ADD COLUMN proposal_template TEXT NOT NULL DEFAULT ''");
+    instance.exec("ALTER TABLE services ADD COLUMN proposal_template TEXT NOT NULL DEFAULT ''");
   }
   if (!existing.has('cta_label')) {
-    db.exec("ALTER TABLE services ADD COLUMN cta_label TEXT NOT NULL DEFAULT 'Замовити послугу'");
+    instance.exec("ALTER TABLE services ADD COLUMN cta_label TEXT NOT NULL DEFAULT 'Замовити послугу'");
   }
 }
 
-function ensureBotCraftColumns(): void {
-  const cols = db.prepare('PRAGMA table_info(botcraft_bots)').all() as Array<{ name: string }>;
+function ensureBotCraftColumns(instance: DatabaseSync): void {
+  const cols = instance.prepare('PRAGMA table_info(botcraft_bots)').all() as Array<{ name: string }>;
   const existing = new Set(cols.map((c) => c.name));
   if (!existing.has('preview_image')) {
-    db.exec("ALTER TABLE botcraft_bots ADD COLUMN preview_image TEXT NOT NULL DEFAULT ''");
+    instance.exec("ALTER TABLE botcraft_bots ADD COLUMN preview_image TEXT NOT NULL DEFAULT ''");
   }
 }
 
@@ -605,10 +837,10 @@ const FLAGSHIP_LAUNCH_PACKS: Record<
   },
 };
 
-function seedCatalogAndRules(): void {
-  ensureServicesColumns();
-  ensureBotCraftColumns();
-  const servicesCount = db.prepare('SELECT COUNT(*) as cnt FROM services').get() as { cnt: number };
+function seedCatalogAndRules(instance: DatabaseSync): void {
+  ensureServicesColumns(instance);
+  ensureBotCraftColumns(instance);
+  const servicesCount = instance.prepare('SELECT COUNT(*) as cnt FROM services').get() as { cnt: number };
   if (servicesCount.cnt === 0) {
     const now = nowIso();
     const initialServices = [
@@ -714,7 +946,7 @@ function seedCatalogAndRules(): void {
       },
     ];
 
-    const insertStmt = db.prepare(
+    const insertStmt = instance.prepare(
       `INSERT INTO services (id, sort_order, name, category, summary, deliverables_json, price_uah, billing_type, client_problem, timeline, proposal_template, cta_label, is_active, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
     );
@@ -738,9 +970,8 @@ function seedCatalogAndRules(): void {
       );
     }
   } else {
-    // Enrich existing flagship launch services if commercial fields are not yet populated
-    const checkStmt = db.prepare('SELECT id, client_problem FROM services WHERE id = ?');
-    const updateStmt = db.prepare(
+    const checkStmt = instance.prepare('SELECT id, client_problem FROM services WHERE id = ?');
+    const updateStmt = instance.prepare(
       `UPDATE services
        SET name = ?, client_problem = ?, timeline = ?, proposal_template = ?, cta_label = ?, updated_at = ?
        WHERE id = ?`
@@ -762,7 +993,7 @@ function seedCatalogAndRules(): void {
     }
   }
 
-  const rulesCount = db.prepare('SELECT COUNT(*) as cnt FROM automation_rules').get() as { cnt: number };
+  const rulesCount = instance.prepare('SELECT COUNT(*) as cnt FROM automation_rules').get() as { cnt: number };
   if (rulesCount.cnt === 0) {
     const now = nowIso();
     const initialRules = [
@@ -803,7 +1034,7 @@ function seedCatalogAndRules(): void {
       },
     ];
 
-    const insertRule = db.prepare(
+    const insertRule = instance.prepare(
       `INSERT INTO automation_rules (id, name, trigger_event, condition_desc, action_type, is_enabled, runs_count, last_run_at, created_at)
        VALUES (?, ?, ?, ?, ?, 1, 0, '', ?)`
     );
@@ -813,9 +1044,15 @@ function seedCatalogAndRules(): void {
     }
   }
 
-  if (getSetting('telegram_ads_chat_id') === null) {
-    setSetting('telegram_ads_chat_id', '-1004336110025');
+  const existingAdsChat = instance
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get('telegram_ads_chat_id') as { value: string } | undefined;
+  if (!existingAdsChat) {
+    instance
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)`
+      )
+      .run('telegram_ads_chat_id', '-1004336110025', nowIso());
   }
 }
-
-seedCatalogAndRules();

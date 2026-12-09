@@ -364,7 +364,10 @@ service cloud.firestore {
         && (
           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paid_at', 'updatedAt'])
         );
-      allow delete: if isAdmin() && isValidId(invoiceId);
+      allow delete: if isAdmin() && isValidId(invoiceId)
+        && (existing().status != 'Оплачено'
+          || !exists(/databases/$(database)/documents/leads/$(existing().lead_id))
+          || !existsAfter(/databases/$(database)/documents/leads/$(existing().lead_id)));
     }
 
     // BotCraft Bots

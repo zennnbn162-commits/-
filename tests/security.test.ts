@@ -1376,3 +1376,518 @@ test('Marketing Hub publish rejects static images on TikTok and gates Telegram p
     }
   }
 });
+
+function createMockRedisClient() {
+  const kv = new Map<string, string>();
+  const lists = new Map<string, string[]>();
+
+  return {
+    kv,
+    lists,
+    isConnected: () => true,
+    ping: async () => 'PONG',
+    get: async (key: string) => kv.get(key) ?? null,
+    set: async (key: string, value: string, options?: { pxMs?: number; nx?: boolean }) => {
+      if (options?.nx && kv.has(key)) return false;
+      kv.set(key, value);
+      return true;
+    },
+    del: async (...keys: string[]) => {
+      let deleted = 0;
+      for (const k of keys) {
+        if (kv.delete(k)) deleted++;
+      }
+      return deleted;
+    },
+    rpush: async (key: string, ...values: string[]) => {
+      const arr = lists.get(key) || [];
+      arr.push(...values);
+      lists.set(key, arr);
+      return arr.length;
+    },
+    lpop: async (key: string) => {
+      const arr = lists.get(key) || [];
+      const item = arr.shift() ?? null;
+      lists.set(key, arr);
+      return item;
+    },
+    llen: async (key: string) => (lists.get(key) || []).length,
+    lrange: async (key: string, start: number, stop: number) => {
+      const arr = lists.get(key) || [];
+      return arr.slice(start, stop + 1);
+    },
+    eval: async (script: string, keys: string[], args: Array<string | number>) => {
+      const key = keys[0];
+      if (script.includes('INCR')) {
+        const next = Number(kv.get(key) || '0') + 1;
+        kv.set(key, String(next));
+        return [next, Number(args[0] || 60000)];
+      }
+      if (script.includes("redis.call('DEL', KEYS[1])") && !script.includes('ARGV[1]')) {
+        const val = kv.get(key) ?? null;
+        if (val !== null) kv.delete(key);
+        return val;
+      }
+      if (script.includes('ARGV[1]')) {
+        if (kv.get(key) === String(args[0])) {
+          kv.delete(key);
+          return 1;
+        }
+        return 0;
+      }
+      return null;
+    },
+    scanKeys: async (pattern: string) => {
+      const prefix = pattern.replace(/\*$/, '');
+      return Array.from(kv.keys()).filter((k) => k.startsWith(prefix));
+    },
+    disconnect: async () => undefined,
+  };
+}
+
+test('Stage 1: REQUIRE_MANAGED_STORE fails closed without REDIS_URL/ENCRYPTION_MASTER_KEY and Redis stateStore scrubs plaintext secrets & enforces single-use OAuth', async () => {
+  const { stateStore } = await import('../server/stateStore.ts');
+  const prevManaged = process.env.REQUIRE_MANAGED_STORE;
+  const prevRedisUrl = process.env.REDIS_URL;
+  const prevMaster = process.env.ENCRYPTION_MASTER_KEY;
+
+  try {
+    // 1. Fail-closed without REDIS_URL when REQUIRE_MANAGED_STORE=true
+    await stateStore.resetForTests();
+    process.env.REQUIRE_MANAGED_STORE = 'true';
+    delete process.env.REDIS_URL;
+    await assert.rejects(stateStore.init({ forceReinit: true }), /REDIS_URL/);
+
+    // 2. Fail-closed without ENCRYPTION_MASTER_KEY in managed/stateless mode
+    delete process.env.ENCRYPTION_MASTER_KEY;
+    securityMod.resetMasterKeyCacheForTests();
+    assert.throws(() => securityMod.getMasterKey(), /ENCRYPTION_MASTER_KEY/);
+    process.env.ENCRYPTION_MASTER_KEY = prevMaster;
+    securityMod.resetMasterKeyCacheForTests();
+
+    // 3. Redis-backed stateStore scrubs forbidden plaintext secrets and rejects plaintext writes
+    const mockRedis = createMockRedisClient();
+    mockRedis.kv.set('nexora:setting:telegram_bot_token', '999999999:PlaintextLeakTokenValue12345');
+    mockRedis.kv.set('nexora:setting:custom_note', 'AIzaSyFakeLeakedKeyValue123456789012345');
+    mockRedis.kv.set('nexora:setting:telegram_ads_chat_id', '-1004336110025');
+
+    await stateStore.init({ redisClient: mockRedis, forceReinit: true });
+    assert.equal(stateStore.getBackend(), 'redis');
+    assert.equal(mockRedis.kv.has('nexora:setting:telegram_bot_token'), false);
+    assert.equal(mockRedis.kv.has('nexora:setting:custom_note'), false);
+    assert.equal(stateStore.getStatus().plaintextViolationsScrubbed, 2);
+
+    assert.throws(
+      () => stateStore.setSetting('api_key', '999999999:PlaintextTokenShouldThrow12345'),
+      /Заборонено зберігати відкритий секрет/
+    );
+
+    // 4. Atomic Lua rate limit works in Redis mode
+    const rl1 = await stateStore.consumeRateLimitAsync('test-redis-rl', 2, 10_000);
+    const rl2 = await stateStore.consumeRateLimitAsync('test-redis-rl', 2, 10_000);
+    const rl3 = await stateStore.consumeRateLimitAsync('test-redis-rl', 2, 10_000);
+    assert.equal(rl1.allowed, true);
+    assert.equal(rl2.allowed, true);
+    assert.equal(rl3.allowed, false);
+
+    // 5. OAuth start ticket & state work across simulated instances via Redis LUA_GET_DEL
+    const authUrlRes = await oauthMod.socialOAuthService.buildAuthorizationUrlAsync('meta', {
+      initiatorUid: 'admin-redis-uid',
+      requestedOrigin: 'https://nexora.example.com',
+    });
+    assert.equal(authUrlRes.ok, true);
+    const parsedStart = new URL(authUrlRes.url!);
+    const rawTicket = parsedStart.searchParams.get('ticket')!;
+
+    const firstRedeem = await oauthMod.socialOAuthService.redeemStartTicketAsync('meta', rawTicket);
+    assert.equal(firstRedeem.ok, true);
+    const secondRedeem = await oauthMod.socialOAuthService.redeemStartTicketAsync('meta', rawTicket);
+    assert.equal(secondRedeem.ok, false);
+
+    const providerState = new URL(firstRedeem.authUrl!).searchParams.get('state')!;
+    const stateConsumed = await stateStore.consumeOAuthStateRecordAsync(providerState, 'meta');
+    assert.equal(stateConsumed?.initiatorUid, 'admin-redis-uid');
+    const stateReplay = await stateStore.consumeOAuthStateRecordAsync(providerState, 'meta');
+    assert.equal(stateReplay, null);
+  } finally {
+    if (prevManaged === undefined) delete process.env.REQUIRE_MANAGED_STORE;
+    else process.env.REQUIRE_MANAGED_STORE = prevManaged;
+    if (prevRedisUrl === undefined) delete process.env.REDIS_URL;
+    else process.env.REDIS_URL = prevRedisUrl;
+    if (prevMaster === undefined) delete process.env.ENCRYPTION_MASTER_KEY;
+    else process.env.ENCRYPTION_MASTER_KEY = prevMaster;
+    securityMod.resetMasterKeyCacheForTests();
+    await stateStore.resetForTests();
+    await stateStore.init({ forceReinit: true });
+  }
+});
+
+test('Stage 1 & 2: App Check enforcement (403), coordinated public/admin lead workflow with partial failure statuses, cascade delete, and paid invoice guard', async () => {
+  const { CrmWorkflowError, FirestoreRestCrmClient } = await import('../server/firestoreRest.ts');
+  const projectInfo = securityMod.getFirebaseProjectInfo();
+
+  const mockVerifier = {
+    async verifyIdToken(token: string) {
+      if (token === 'admin-crm-token') {
+        return {
+          uid: 'admin-uid-crm',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: true,
+          aud: projectInfo.projectId,
+          iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        };
+      }
+      throw Object.assign(new Error('Invalid token'), { code: 'auth/argument-error' });
+    },
+  };
+
+  const mockAppCheckVerifier = {
+    async verifyToken(token: string) {
+      if (token !== 'valid-app-check-token') {
+        throw new Error('Invalid App Check token');
+      }
+      return { appId: 'app-id-1' };
+    },
+  };
+
+  const mockCrmClient = {
+    async createPublicLeadAndWorkflow(input: { companyName: string; contactName: string; contactInfo: string; category: string; needs: string; potentialAmount: number }) {
+      return {
+        id: 'lead_pub_001',
+        leadSaved: true,
+        telegramSent: false,
+        telegramError: 'Telegram Bot не налаштовано',
+        crmAutomationOk: true,
+        automationResults: [
+          {
+            ruleId: 'rule_lead_ai_proposal',
+            ruleName: 'Підготовка КП',
+            actionType: 'prepare_proposal_draft',
+            status: 'Виконано',
+            detail: 'Чернетку КП створено',
+          },
+        ],
+        lead: {
+          id: 'lead_pub_001',
+          company_name: input.companyName,
+          contact_name: input.contactName,
+          contact_info: input.contactInfo,
+          status: 'Новий',
+        },
+      };
+    },
+    async createAdminLeadAndWorkflow(_idToken: string, input: { company_name: string; contact_info: string }) {
+      return {
+        id: 'lead_adm_002',
+        leadSaved: true,
+        telegramSent: true,
+        crmAutomationOk: false,
+        crmError: 'Тимчасова помилка правила CRM',
+        automationResults: [
+          {
+            ruleId: 'rule_lead_ai_proposal',
+            status: 'Помилка',
+            detail: 'Тимчасова помилка правила CRM',
+          },
+        ],
+        lead: {
+          id: 'lead_adm_002',
+          company_name: input.company_name,
+          contact_info: input.contact_info,
+          status: 'Новий',
+        },
+      };
+    },
+    async cascadeDeleteLead(_idToken: string, leadId: string) {
+      return {
+        leadId,
+        deletedInteractions: 3,
+        deletedInvoices: 2,
+        leadDeleted: true,
+      };
+    },
+    async safeDeleteInvoice(_idToken: string, invoiceId: string) {
+      if (invoiceId === 'inv_paid_1') {
+        throw new CrmWorkflowError(
+          'Оплачений рахунок заборонено видаляти окремо, поки існує пов’язаний клієнт у CRM.',
+          409,
+          'PAID_INVOICE_PROTECTED'
+        );
+      }
+      return { invoiceId, leadId: 'lead_adm_002', deleted: true };
+    },
+  };
+
+  const { stateStore } = await import('../server/stateStore.ts');
+  const mockRedisForStage2 = createMockRedisClient();
+  await stateStore.init({ redisClient: mockRedisForStage2, forceReinit: true });
+
+  const prevEnforced = process.env.FIREBASE_APP_CHECK_ENFORCED;
+  process.env.FIREBASE_APP_CHECK_ENFORCED = 'true';
+
+  const app = await serverMod.createNexoraApp({
+    withVite: false,
+    firebaseVerifier: mockVerifier,
+    appCheckVerifier: mockAppCheckVerifier,
+    firestoreClient: mockCrmClient,
+  });
+
+  let srv: http.Server | null = null;
+  try {
+    const url = await new Promise<string>((resolve) => {
+      srv = app.listen(0, '127.0.0.1', () => {
+        const addr = srv!.address() as AddressInfo;
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    // 1. App Check enforcement rejects missing or invalid token with 403
+    const missingAcRes = await fetch(`${url}/api/public/leads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contactName: 'Олег',
+        contactInfo: '+380671112233',
+        submittedAfterMs: 2500,
+      }),
+    });
+    assert.equal(missingAcRes.status, 403);
+
+    const badAcRes = await fetch(`${url}/api/public/leads`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Firebase-AppCheck': 'bad-token',
+      },
+      body: JSON.stringify({
+        contactName: 'Олег',
+        contactInfo: '+380671112233',
+        submittedAfterMs: 2500,
+      }),
+    });
+    assert.equal(badAcRes.status, 403);
+
+    // 2. Valid App Check executes server lead creation & preserves granular status breakdown
+    const okPublicRes = await fetch(`${url}/api/public/leads`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Firebase-AppCheck': 'valid-app-check-token',
+      },
+      body: JSON.stringify({
+        companyName: 'Dental Plus',
+        contactName: 'Марія',
+        contactInfo: '@dental_plus_ua',
+        needs: 'Потрібен Telegram-бот для запису',
+        submittedAfterMs: 3200,
+      }),
+    });
+    assert.equal(okPublicRes.status, 200);
+    const okPublicJson = (await okPublicRes.json()) as {
+      ok: boolean;
+      id: string;
+      leadSaved: boolean;
+      telegramSent: boolean;
+      telegramError?: string;
+      crmAutomationOk: boolean;
+      automationResults: Array<{ ruleId: string; status: string }>;
+    };
+    assert.equal(okPublicJson.ok, true);
+    assert.equal(okPublicJson.id, 'lead_pub_001');
+    assert.equal(okPublicJson.leadSaved, true);
+    assert.equal(okPublicJson.telegramSent, false);
+    assert.match(okPublicJson.telegramError || '', /Telegram/);
+    assert.equal(okPublicJson.crmAutomationOk, true);
+    assert.equal(okPublicJson.automationResults.length, 1);
+
+    // 3. Admin CRM create lead preserves granular CRM partial error reporting
+    const crmCreateRes = await fetch(`${url}/api/crm/leads`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-crm-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        company_name: 'Barbershop Pro',
+        contact_info: '+380991234567',
+        potential_amount: 18000,
+      }),
+    });
+    assert.equal(crmCreateRes.status, 200);
+    const crmCreateJson = (await crmCreateRes.json()) as {
+      leadSaved: boolean;
+      telegramSent: boolean;
+      crmAutomationOk: boolean;
+      crmError?: string;
+    };
+    assert.equal(crmCreateJson.leadSaved, true);
+    assert.equal(crmCreateJson.telegramSent, true);
+    assert.equal(crmCreateJson.crmAutomationOk, false);
+    assert.match(crmCreateJson.crmError || '', /помилка правила CRM/i);
+
+    // 4. Cascade lead deletion returns deleted interactions and invoices counts
+    const delLeadRes = await fetch(`${url}/api/crm/leads/lead_adm_002`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer admin-crm-token' },
+    });
+    assert.equal(delLeadRes.status, 200);
+    const delLeadJson = (await delLeadRes.json()) as {
+      leadDeleted: boolean;
+      deletedInteractions: number;
+      deletedInvoices: number;
+    };
+    assert.equal(delLeadJson.leadDeleted, true);
+    assert.equal(delLeadJson.deletedInteractions, 3);
+    assert.equal(delLeadJson.deletedInvoices, 2);
+
+    // 5. Paid invoice deletion blocked with 409; unpaid invoice deletes safely
+    const paidInvRes = await fetch(`${url}/api/crm/invoices/inv_paid_1`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer admin-crm-token' },
+    });
+    assert.equal(paidInvRes.status, 409);
+
+    const unpaidInvRes = await fetch(`${url}/api/crm/invoices/inv_draft_2`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer admin-crm-token' },
+    });
+    assert.equal(unpaidInvRes.status, 200);
+
+    // 6. Direct FirestoreRestCrmClient safeDeleteInvoice blocks Оплачено if parent lead exists
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (targetUrl: string | URL | Request) => {
+        const u = typeof targetUrl === 'string' ? targetUrl : targetUrl.toString();
+        if (u.includes('/invoices/inv_paid_rest')) {
+          return new Response(
+            JSON.stringify({
+              name: 'projects/mesmerizing-valve-9k4jk/databases/(default)/documents/invoices/inv_paid_rest',
+              fields: {
+                status: { stringValue: 'Оплачено' },
+                lead_id: { stringValue: 'lead_parent_1' },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.includes('/leads/lead_parent_1')) {
+          return new Response(
+            JSON.stringify({
+              name: 'projects/mesmerizing-valve-9k4jk/databases/(default)/documents/leads/lead_parent_1',
+              fields: { company_name: { stringValue: 'Active Parent Lead' } },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const restClient = new FirestoreRestCrmClient();
+      await assert.rejects(
+        restClient.safeDeleteInvoice('admin-crm-token', 'inv_paid_rest'),
+        /PAID_INVOICE_PROTECTED|заборонено видаляти/i
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  } finally {
+    if (prevEnforced === undefined) delete process.env.FIREBASE_APP_CHECK_ENFORCED;
+    else process.env.FIREBASE_APP_CHECK_ENFORCED = prevEnforced;
+    if (srv) {
+      await new Promise<void>((resolve) => srv!.close(() => resolve()));
+    }
+    await stateStore.resetForTests();
+    await stateStore.init({ forceReinit: true });
+  }
+});
+
+test('Stage 3 & 4: Unified httpClient allowlist, distributed locks, worker jobQueue, correlationId logging, and OpenAPI 3.1.0 contract', async () => {
+  const { httpRequest } = await import('../server/httpClient.ts');
+  const { stateStore } = await import('../server/stateStore.ts');
+  const { enqueueJob, processNextJob, getJobsSnapshot } = await import('../server/workers/jobQueue.ts');
+  const { redactSensitiveText, runWithCorrelation } = await import('../server/logger.ts');
+
+  // 1. Unified httpClient blocks non-allowlisted hosts and private endpoints before network
+  await assert.rejects(
+    httpRequest('https://evil.example.com/hook', {
+      allowedHosts: ['api.telegram.org'],
+    }),
+    /не входить до списку дозволених/
+  );
+  await assert.rejects(
+    httpRequest('http://127.0.0.1:8080/internal'),
+    /Заборонений або некоректний зовнішній URL/
+  );
+
+  // 2. Distributed lock mutual exclusion
+  const lockA = await stateStore.acquireLock('unit-test:lock', 30_000);
+  assert.ok(lockA);
+  const lockB = await stateStore.acquireLock('unit-test:lock', 30_000);
+  assert.equal(lockB, null);
+  await stateStore.releaseLock('unit-test:lock', 'wrong-token');
+  assert.equal(await stateStore.acquireLock('unit-test:lock', 30_000), null);
+  await stateStore.releaseLock('unit-test:lock', lockA!);
+  const lockAfterRelease = await stateStore.acquireLock('unit-test:lock', 30_000);
+  assert.ok(lockAfterRelease);
+  await stateStore.releaseLock('unit-test:lock', lockAfterRelease!);
+
+  // 3. Job Queue executes queued work with correlationId propagation
+  let observedCorrelation = '';
+  const job = await runWithCorrelation({ correlationId: 'corr-worker-999' }, () =>
+    enqueueJob('telegram.poll', { source: 'test' })
+  );
+  assert.equal(job.correlationId, 'corr-worker-999');
+
+  const processed = await processNextJob(async (activeJob) => {
+    observedCorrelation = activeJob.correlationId;
+    return { ok: true };
+  });
+  assert.equal(processed?.status, 'completed');
+  assert.equal(observedCorrelation, 'corr-worker-999');
+  const snapshot = await getJobsSnapshot();
+  assert.equal(snapshot.recentHistory.some((j) => j.id === job.id && j.status === 'completed'), true);
+
+  // 4. Secret redaction protects Bearer tokens, AIza keys, Telegram tokens, and ?access_token=
+  const rawLeak =
+    'Authorization: Bearer secretJwtToken123456 & AIzaSySecretGoogleKey1234567890 & ?access_token=EAASecretMetaToken12345';
+  const redacted = redactSensitiveText(rawLeak);
+  assert.equal(redacted.includes('secretJwtToken123456'), false);
+  assert.equal(redacted.includes('AIzaSySecretGoogleKey1234567890'), false);
+  assert.equal(redacted.includes('EAASecretMetaToken12345'), false);
+
+  // 5. X-Correlation-Id propagation & /api/openapi.json & /api/health readiness
+  const healthRes = await fetch(`${baseUrl}/api/health`, {
+    headers: { 'X-Correlation-Id': 'req-corr-test-42' },
+  });
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('x-correlation-id'), 'req-corr-test-42');
+  const healthJson = (await healthRes.json()) as {
+    correlationId: string;
+    stateStore: { backend: string };
+    security: { encryptionConfigured: boolean };
+  };
+  assert.equal(healthJson.correlationId, 'req-corr-test-42');
+  assert.equal(typeof healthJson.stateStore.backend, 'string');
+  assert.equal(healthJson.security.encryptionConfigured, true);
+
+  const openapiRes = await fetch(`${baseUrl}/api/openapi.json`);
+  assert.equal(openapiRes.status, 200);
+  const spec = (await openapiRes.json()) as {
+    openapi: string;
+    paths: Record<string, unknown>;
+  };
+  assert.equal(spec.openapi, '3.1.0');
+  for (const requiredPath of [
+    '/api/health',
+    '/api/public/leads',
+    '/api/crm/leads',
+    '/api/crm/leads/{id}',
+    '/api/crm/invoices/{id}',
+    '/api/workers/jobs',
+    '/api/integrations',
+    '/api/ai/sales-agent',
+    '/auth/{provider}/callback',
+  ]) {
+    assert.ok(spec.paths[requiredPath], `Missing OpenAPI path: ${requiredPath}`);
+  }
+});

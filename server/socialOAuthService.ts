@@ -1,11 +1,7 @@
 import crypto from 'node:crypto';
-import {
-  consumeOAuthStartTicket,
-  consumeOAuthStateRecord,
-  createOAuthStateRecord,
-  getSetting,
-  setSetting,
-} from './db.ts';
+import { type StoredOAuthState } from './db.ts';
+import { httpRequest } from './httpClient.ts';
+import { stateStore } from './stateStore.ts';
 import { decryptSecret, encryptSecret, redactSecrets, safeLogError } from './security.ts';
 import {
   saveMetaToken,
@@ -13,6 +9,12 @@ import {
   verifyMetaToken,
   verifyTikTokToken,
 } from './integrations.ts';
+
+const createOAuthStateRecord = (record: StoredOAuthState) => stateStore.createOAuthStateRecord(record);
+const consumeOAuthStartTicket = (startTicket: string, provider: 'meta' | 'tiktok') =>
+  stateStore.consumeOAuthStartTicket(startTicket, provider);
+const getSetting = (key: string) => stateStore.getSetting(key);
+const setSetting = (key: string, value: string) => stateStore.setSetting(key, value);
 
 export type OAuthProvider = 'meta' | 'tiktok';
 
@@ -342,6 +344,19 @@ export class SocialOAuthService {
     };
   }
 
+  public async buildAuthorizationUrlAsync(
+    provider: OAuthProvider,
+    options: {
+      initiatorUid: string;
+      requestedOrigin?: string;
+      requestHostOrigin?: string;
+    }
+  ): Promise<OAuthAuthorizationResult> {
+    const out = this.buildAuthorizationUrl(provider, options);
+    await stateStore.flushPendingWrites();
+    return out;
+  }
+
   public redeemStartTicket(
     provider: OAuthProvider,
     rawTicket: string
@@ -372,6 +387,36 @@ export class SocialOAuthService {
     };
   }
 
+  public async redeemStartTicketAsync(
+    provider: OAuthProvider,
+    rawTicket: string
+  ): Promise<OAuthStartTicketResult> {
+    const parts = rawTicket.split('.');
+    if (parts.length !== 2) {
+      return { ok: false, error: 'Недійсний квиток ініціації OAuth2.' };
+    }
+    const [ticketId, bindNonce] = parts;
+    if (!/^[0-9a-f]{32}$/i.test(ticketId) || !/^[0-9a-f]{48}$/i.test(bindNonce)) {
+      return { ok: false, error: 'Некоректний формат квитка OAuth2.' };
+    }
+
+    const record = await stateStore.consumeOAuthStartTicketAsync(ticketId, provider);
+    if (!record) {
+      return { ok: false, error: 'Квиток запуску OAuth2 недійсний, прострочений або вже використаний.' };
+    }
+
+    const expectedHash = sha256Hex(`${record.initiatorUid}:${bindNonce}`);
+    if (!timingSafeHexEquals(expectedHash, record.sessionHash)) {
+      return { ok: false, error: 'Помилка перевірки прив’язки OAuth2-сесії.' };
+    }
+
+    return {
+      ok: true,
+      authUrl: record.authUrl,
+      bindNonce,
+    };
+  }
+
   public async exchangeCallbackCode(
     provider: OAuthProvider,
     code: string,
@@ -379,7 +424,7 @@ export class SocialOAuthService {
     bindNonceFromCookie?: string,
     requestHostOrigin?: string
   ): Promise<OAuthExchangeResult> {
-    const pending = consumeOAuthStateRecord(state, provider);
+    const pending = await stateStore.consumeOAuthStateRecordAsync(state, provider);
     if (!pending) {
       return { ok: false, error: 'Недійсний, використаний або прострочений параметр OAuth2 state.' };
     }
@@ -448,9 +493,14 @@ export class SocialOAuthService {
         code,
       });
 
-      const res = await fetch(
+      const res = await httpRequest(
         `https://graph.facebook.com/v21.0/oauth/access_token?${tokenParams.toString()}`,
-        { method: 'GET', signal: AbortSignal.timeout(10000) }
+        {
+          method: 'GET',
+          timeoutMs: 10000,
+          allowedHosts: ['graph.facebook.com'],
+          operation: 'oauth.meta.token',
+        }
       );
       const data = (await res.json()) as {
         access_token?: string;
@@ -479,9 +529,14 @@ export class SocialOAuthService {
           client_secret: creds.clientSecret,
           fb_exchange_token: finalToken,
         });
-        const longRes = await fetch(
+        const longRes = await httpRequest(
           `https://graph.facebook.com/v21.0/oauth/access_token?${longParams.toString()}`,
-          { method: 'GET', signal: AbortSignal.timeout(8000) }
+          {
+            method: 'GET',
+            timeoutMs: 8000,
+            allowedHosts: ['graph.facebook.com'],
+            operation: 'oauth.meta.long_token',
+          }
         );
         if (longRes.ok) {
           const longData = (await longRes.json()) as {
@@ -550,11 +605,13 @@ export class SocialOAuthService {
         code_verifier: codeVerifier,
       });
 
-      const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      const res = await httpRequest('https://open.tiktokapis.com/v2/oauth/token/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
-        signal: AbortSignal.timeout(10000),
+        timeoutMs: 10000,
+        allowedHosts: ['open.tiktokapis.com'],
+        operation: 'oauth.tiktok.token',
       });
 
       const data = (await res.json()) as {
@@ -648,11 +705,13 @@ export class SocialOAuthService {
         refresh_token: refreshToken,
       });
 
-      const res = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      const res = await httpRequest('https://open.tiktokapis.com/v2/oauth/token/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
-        signal: AbortSignal.timeout(10000),
+        timeoutMs: 10000,
+        allowedHosts: ['open.tiktokapis.com'],
+        operation: 'oauth.tiktok.refresh',
       });
 
       const data = (await res.json()) as {

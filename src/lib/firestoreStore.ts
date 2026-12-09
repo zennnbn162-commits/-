@@ -15,7 +15,6 @@ import {
 } from 'firebase/firestore';
 import {
   db,
-  getOptionalAppCheckHeader,
   handleFirestoreError,
   OperationType,
 } from '../firebase';
@@ -32,6 +31,7 @@ import {
   type AutomationLog,
   type AutomationRule,
   type BotCraftBot,
+  type CascadeDeleteLeadResponse,
   type ContentItem,
   type DashboardData,
   type IntegrationsStatus,
@@ -40,6 +40,8 @@ import {
   type LeadInteraction,
   type LeadItem,
   type LeadStatus,
+  type LeadWorkflowResponse,
+  type SafeDeleteInvoiceResponse,
   type ServiceItem,
 } from '../types';
 
@@ -233,7 +235,7 @@ export async function submitPublicLead(input: {
   utmCampaign?: string;
   _hp?: string;
   submittedAfterMs?: number;
-}): Promise<{ id: string; message: string }> {
+}): Promise<LeadWorkflowResponse> {
   if (typeof input._hp === 'string' && input._hp.trim().length > 0) {
     throw new Error('Запит відхилено перевіркою захисту форми.');
   }
@@ -258,66 +260,30 @@ export async function submitPublicLead(input: {
   const utmTag = [utmSource, utmMedium, utmCampaign].filter(Boolean).join(' / ');
   const baseNeeds = clip(input.needs, 1300) || `Запит на послугу: ${serviceName}`;
   const needs = clip(utmTag ? `[Реклама: ${utmTag}] ${baseNeeds}` : baseNeeds, 1500);
-
-  const id = newId('lead');
-  const now = nowIso();
   const displayCompany = clip(input.companyName, 160) || contactName;
 
-  try {
-    await setDoc(doc(db, 'leads', id), {
-      company_name: displayCompany,
-      contact_name: contactName,
-      contact_info: contactInfo,
-      source: 'Сайт NEXORA',
+  return apiRequest<LeadWorkflowResponse>('/api/public/leads', {
+    method: 'POST',
+    public: true,
+    body: {
+      companyName: displayCompany,
+      contactName,
+      contactInfo,
       category: clip(input.category, 100) || 'Локальний малий бізнес',
+      serviceId: clip(input.serviceId, 64) || 'srv_complex',
+      serviceName,
+      budgetUah: potentialAmount,
       needs,
-      potential_amount: potentialAmount,
-      status: 'Новий',
-      next_action: 'Зв’язатися та уточнити деталі запиту',
-      reminder_at: '',
-      ai_analysis: '',
-      created_at: now,
-      updated_at: now,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `leads/${id}`);
-  }
-
-  // Best-effort server notification (Telegram alert if configured in Workspace or Secrets)
-  try {
-    const appCheckHeaders = await getOptionalAppCheckHeader();
-    await fetch('/api/public/notify-lead', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...appCheckHeaders,
-      },
-      body: JSON.stringify({
-        leadId: id,
-        contactName,
-        companyName: displayCompany,
-        contactInfo,
-        needs,
-        serviceName,
-        budgetUah: potentialAmount,
-        utmSource,
-        utmCampaign,
-        submittedAfterMs:
-          typeof input.submittedAfterMs === 'number' && Number.isFinite(input.submittedAfterMs)
-            ? Math.max(0, Math.round(input.submittedAfterMs))
-            : undefined,
-      }),
-    });
-  } catch {
-    // Non-fatal if notification fails
-  }
-
-  return {
-    id,
-    message: 'Заявку успішно прийнято та збережено в NEXORA CRM.',
-  };
+      utmSource,
+      utmMedium,
+      utmCampaign,
+      _hp: input._hp || '',
+      submittedAfterMs:
+        typeof input.submittedAfterMs === 'number' && Number.isFinite(input.submittedAfterMs)
+          ? Math.max(0, Math.round(input.submittedAfterMs))
+          : undefined,
+    },
+  });
 }
 
 // --- Services Catalog (Admin) ---
@@ -674,32 +640,33 @@ export async function createLead(
     ai_analysis?: string;
   },
   token?: string | null
-): Promise<LeadItem> {
+): Promise<LeadItem & { workflowStatus?: LeadWorkflowResponse }> {
   const companyName = clip(input.company_name, 160);
   const contactInfo = clip(input.contact_info, 180);
   if (!companyName || !contactInfo) {
     throw new Error('Назва компанії та контакт обов’язкові.');
   }
 
-  const existing = await fetchLeads();
-  const normCompany = companyName.toLowerCase();
-  const normContact = contactInfo.toLowerCase();
-  const isGenericContact =
-    normContact.includes('потребує уточнення') || normContact === '—' || normContact === '-';
-
-  const dup = existing.find((row) => {
-    if (row.company_name.trim().toLowerCase() === normCompany) return true;
-    if (!isGenericContact && row.contact_info.trim().toLowerCase() === normContact) return true;
-    return false;
+  const res = await apiRequest<LeadWorkflowResponse>('/api/crm/leads', {
+    method: 'POST',
+    token,
+    body: {
+      company_name: companyName,
+      contact_name: clip(input.contact_name, 120) || companyName,
+      contact_info: contactInfo,
+      source: clip(input.source, 80) || 'Ручне додавання',
+      category: clip(input.category, 100) || 'Локальний малий бізнес',
+      needs: clip(input.needs, 1500),
+      potential_amount: toInt(input.potential_amount, 0),
+      next_action: clip(input.next_action, 250),
+      reminder_at: clip(input.reminder_at, 40),
+      ai_analysis: clip(input.ai_analysis, 3000),
+    },
   });
 
-  if (dup) {
-    throw new Error(`Клієнт «${dup.company_name}» вже збережений у CRM.`);
-  }
-
-  const id = newId('lead');
   const now = nowIso();
-  const leadData = {
+  const leadItem: LeadItem = res.lead || {
+    id: res.id,
     company_name: companyName,
     contact_name: clip(input.contact_name, 120) || companyName,
     contact_info: contactInfo,
@@ -707,37 +674,19 @@ export async function createLead(
     category: clip(input.category, 100) || 'Локальний малий бізнес',
     needs: clip(input.needs, 1500),
     potential_amount: toInt(input.potential_amount, 0),
-    status: 'Новий' as LeadStatus,
+    status: 'Новий',
     next_action: clip(input.next_action, 250),
     reminder_at: clip(input.reminder_at, 40),
     ai_analysis: clip(input.ai_analysis, 3000),
     created_at: now,
     updated_at: now,
+    interactions: [],
   };
 
-  try {
-    await setDoc(doc(db, 'leads', id), {
-      ...leadData,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `leads/${id}`);
-  }
-
-  await triggerFirestoreAutomation(
-    'lead.created',
-    {
-      leadId: id,
-      companyName,
-      contactInfo,
-      needs: leadData.needs,
-      potentialAmount: leadData.potential_amount,
-    },
-    token
-  );
-
-  return { id, ...leadData, interactions: [] };
+  return {
+    ...leadItem,
+    workflowStatus: res,
+  };
 }
 
 export async function updateLead(
@@ -783,18 +732,14 @@ export async function updateLead(
   }
 }
 
-export async function deleteLead(id: string): Promise<void> {
-  try {
-    const intSnap = await getDocs(collection(db, 'leads', id, 'interactions'));
-    const batch = writeBatch(db);
-    for (const d of intSnap.docs) {
-      batch.delete(d.ref);
-    }
-    batch.delete(doc(db, 'leads', id));
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `leads/${id}`);
-  }
+export async function deleteLead(
+  id: string,
+  token?: string | null
+): Promise<CascadeDeleteLeadResponse> {
+  return apiRequest<CascadeDeleteLeadResponse>(`/api/crm/leads/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    token,
+  });
 }
 
 export async function addLeadInteraction(
@@ -946,6 +891,19 @@ export async function payInvoice(invoiceId: string, token?: string | null): Prom
       totalAmount: inv.total_amount,
     },
     token
+  );
+}
+
+export async function deleteInvoice(
+  invoiceId: string,
+  token?: string | null
+): Promise<SafeDeleteInvoiceResponse> {
+  return apiRequest<SafeDeleteInvoiceResponse>(
+    `/api/crm/invoices/${encodeURIComponent(invoiceId)}`,
+    {
+      method: 'DELETE',
+      token,
+    }
   );
 }
 

@@ -12,6 +12,7 @@ export class ApiRequestError extends Error {
 
 let unauthorizedHandler: ((reason?: string) => void) | null = null;
 let tokenProvider: ((forceRefresh?: boolean) => Promise<string | null>) | null = null;
+let appCheckHeaderProvider: (() => Promise<Record<string, string>>) | null = null;
 
 export function setUnauthorizedHandler(handler: ((reason?: string) => void) | null): void {
   unauthorizedHandler = handler;
@@ -21,6 +22,12 @@ export function setTokenProvider(
   provider: ((forceRefresh?: boolean) => Promise<string | null>) | null
 ): void {
   tokenProvider = provider;
+}
+
+export function setAppCheckHeaderProvider(
+  provider: (() => Promise<Record<string, string>>) | null
+): void {
+  appCheckHeaderProvider = provider;
 }
 
 export function isPublicApiPath(path: string): boolean {
@@ -72,6 +79,14 @@ export async function apiRequest<T>(
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
+    if (!isProtectedRequest && appCheckHeaderProvider) {
+      try {
+        const extra = await appCheckHeaderProvider();
+        Object.assign(headers, extra);
+      } catch {
+        // App Check header optional unless enforced by server
+      }
+    }
     if (isProtectedRequest && activeToken) {
       headers['Authorization'] = `Bearer ${activeToken}`;
     }

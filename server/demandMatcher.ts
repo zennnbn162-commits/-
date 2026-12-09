@@ -1,5 +1,6 @@
 import type { DiscoveredProspect } from './ai.ts';
-import { redactSecrets, safeFetchWithRedirects } from './security.ts';
+import { httpRequest } from './httpClient.ts';
+import { redactSecrets } from './security.ts';
 
 interface ServiceMatchRule {
   serviceName: string;
@@ -346,16 +347,17 @@ export async function scanPublicTelegramChannels(
     slugs.map(async (slug) => {
       const publicUrl = `https://t.me/s/${slug}`;
       try {
-        const res = await safeFetchWithRedirects(
-          publicUrl,
-          {
-            headers: {
-              'User-Agent': 'NEXORA-DemandRadar/1.0',
-              Accept: 'text/html',
-            },
+        const res = await httpRequest(publicUrl, {
+          headers: {
+            'User-Agent': 'NEXORA-DemandRadar/1.0',
+            Accept: 'text/html',
           },
-          { httpsOnly: true, maxRedirects: 2, timeoutMs: 8000 }
-        );
+          httpsOnly: true,
+          maxRedirects: 2,
+          timeoutMs: 8000,
+          allowedHosts: ['t.me', 'telegram.me'],
+          operation: 'demand.telegram_channel',
+        });
         if (!res.ok) {
           channelNotes.push(`@${slug}: HTTP ${res.status}`);
           return;
@@ -450,16 +452,17 @@ export async function scanFreelancehuntProjects(
 }> {
   const feedUrl = 'https://freelancehunt.com/projects.rss';
   try {
-    const res = await safeFetchWithRedirects(
-      feedUrl,
-      {
-        headers: {
-          'User-Agent': 'NEXORA-DemandRadar/1.0',
-          Accept: 'application/rss+xml, application/xml, text/xml',
-        },
+    const res = await httpRequest(feedUrl, {
+      headers: {
+        'User-Agent': 'NEXORA-DemandRadar/1.0',
+        Accept: 'application/rss+xml, application/xml, text/xml',
       },
-      { httpsOnly: true, maxRedirects: 2, timeoutMs: 8000 }
-    );
+      httpsOnly: true,
+      maxRedirects: 2,
+      timeoutMs: 8000,
+      allowedHosts: ['freelancehunt.com'],
+      operation: 'demand.freelancehunt',
+    });
     if (!res.ok) {
       return { prospects: [], sources: [] };
     }
@@ -593,16 +596,17 @@ export async function scanProzorroItTenders(
   const apiUrl =
     'https://public-api.prozorro.gov.ua/api/2.5/tenders?descending=1&limit=45&opt_fields=title,procuringEntity,value,tenderID';
   try {
-    const res = await safeFetchWithRedirects(
-      apiUrl,
-      {
-        headers: {
-          'User-Agent': 'NEXORA-DemandRadar/1.0',
-          Accept: 'application/json',
-        },
+    const res = await httpRequest(apiUrl, {
+      headers: {
+        'User-Agent': 'NEXORA-DemandRadar/1.0',
+        Accept: 'application/json',
       },
-      { httpsOnly: true, maxRedirects: 2, timeoutMs: 7000 }
-    );
+      httpsOnly: true,
+      maxRedirects: 2,
+      timeoutMs: 7000,
+      allowedHosts: ['public-api.prozorro.gov.ua'],
+      operation: 'demand.prozorro',
+    });
     if (!res.ok) return { prospects: [], sources: [] };
     const data = (await res.json()) as { data?: ProzorroTenderItem[] };
     const items = Array.isArray(data.data) ? data.data : [];

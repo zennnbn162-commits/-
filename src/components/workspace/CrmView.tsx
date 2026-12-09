@@ -7,6 +7,7 @@ import {
   addLeadInteraction,
   createInvoice,
   createLead,
+  deleteInvoice,
   deleteLead,
   fetchInvoices,
   fetchLeads,
@@ -54,6 +55,7 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   const [copiedInvId, setCopiedInvId] = useState<string | null>(null);
   const [quickPitch, setQuickPitch] = useState('');
   const [crmNotice, setCrmNotice] = useState<string | null>(null);
+  const [workflowNotice, setWorkflowNotice] = useState<string | null>(null);
 
   async function loadData() {
     setLoading(true);
@@ -79,14 +81,32 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
 
   async function handleCreateLead(e: FormEvent) {
     e.preventDefault();
+    setError(null);
+    setWorkflowNotice(null);
     try {
-      await createLead(
+      const created = await createLead(
         {
           ...newLeadForm,
           potential_amount: Number(newLeadForm.potential_amount || 0),
         },
         token
       );
+      const wf = created.workflowStatus;
+      if (wf) {
+        setWorkflowNotice(
+          [
+            wf.leadSaved ? 'Лід збережено у CRM' : 'Лід не збережено',
+            wf.telegramSent
+              ? 'Telegram надіслано'
+              : `Telegram: ${wf.telegramError || 'не надіслано'}`,
+            wf.crmAutomationOk
+              ? 'автоматизація CRM виконана'
+              : `CRM-автоматизація: ${wf.crmError || 'не вдалася'}`,
+          ].join(' · ')
+        );
+      } else {
+        setWorkflowNotice(`Клієнта «${created.company_name}» збережено у CRM.`);
+      }
       setShowNewModal(false);
       setNewLeadForm({
         company_name: '',
@@ -172,12 +192,27 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   }
 
   async function handleDeleteLead(leadId: string) {
+    setError(null);
+    setWorkflowNotice(null);
     try {
-      await deleteLead(leadId);
+      const deleted = await deleteLead(leadId, token);
+      setWorkflowNotice(deleted.message);
       if (selectedLead?.id === leadId) setSelectedLead(null);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Помилка видалення.');
+    }
+  }
+
+  async function handleDeleteInvoice(invoiceId: string) {
+    setError(null);
+    setWorkflowNotice(null);
+    try {
+      const out = await deleteInvoice(invoiceId, token);
+      setWorkflowNotice(out.message);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося видалити рахунок.');
     }
   }
 
@@ -222,6 +257,15 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
         <div className="p-3.5 rounded-lg border border-red-500/40 bg-red-500/10 text-sm text-red-600 dark:text-red-300 flex items-center justify-between">
           <span>{error}</span>
           <button type="button" onClick={() => setError(null)} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {workflowNotice && (
+        <div className="p-3.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-sm text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
+          <span>{workflowNotice}</span>
+          <button type="button" onClick={() => setWorkflowNotice(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -620,19 +664,31 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                               {inv.paid_at ? ` (${formatDateTime(inv.paid_at)})` : ''}
                             </div>
                           </div>
-                          {inv.status !== 'Оплачено' ? (
-                            <button
-                              type="button"
-                              onClick={() => handlePayInvoice(inv.id)}
-                              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
-                            >
-                              Підтвердити оплату
-                            </button>
-                          ) : (
-                            <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                              Оплачено
-                            </span>
-                          )}
+                          <div className="flex items-center gap-2">
+                            {inv.status !== 'Оплачено' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePayInvoice(inv.id)}
+                                  className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                                >
+                                  Підтвердити оплату
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteInvoice(inv.id)}
+                                  title="Видалити рахунок без видалення клієнта"
+                                  className="p-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-red-500 hover:border-red-500/40 transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                                Оплачено
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800">

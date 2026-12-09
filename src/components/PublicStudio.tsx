@@ -372,8 +372,17 @@ export function PublicStudio({
         _hp: formData.websiteUrl,
         submittedAfterMs: Date.now() - formOpenedAtRef.current,
       });
+      const statusDetails = [
+        res.leadSaved ? 'Лід збережено у CRM' : 'Лід не збережено',
+        res.telegramSent
+          ? 'Telegram надіслано'
+          : `Telegram не надіслано${res.telegramError ? ` (${res.telegramError})` : ''}`,
+        res.crmAutomationOk
+          ? 'автоматизація CRM виконана'
+          : `сповіщення/автоматизація CRM не вдалася${res.crmError ? ` (${res.crmError})` : ''}`,
+      ].join(' · ');
       setSubmitSuccess(
-        `${res.message} Ми отримали ваш контакт і зв’яжемося найближчим часом.`
+        `${statusDetails}. Ми отримали ваш контакт і зв’яжемося найближчим часом.`
       );
       formOpenedAtRef.current = Date.now();
       setFormData((prev) => ({

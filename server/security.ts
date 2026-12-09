@@ -7,6 +7,7 @@ import type { Request, Response as ExpressResponse, NextFunction } from 'express
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getAppCheck } from 'firebase-admin/app-check';
+import { logError, logWarn, redactSensitiveText } from './logger.ts';
 
 export const ADMIN_EMAIL = 'zennnbn162@gmail.com';
 
@@ -347,8 +348,9 @@ export async function verifyFirebaseTokenDetailed(
         if (firstReason === 'missing_iam_permissions' && !requireRevocationStrict) {
           if (!loggedStarterTierIamFallback) {
             loggedStarterTierIamFallback = true;
-            console.warn(
-              '[security] Firebase checkRevoked IAM / Identity Toolkit API unavailable on this runtime; falling back to cryptographic JWT verification.'
+            logWarn(
+              'security.auth',
+              'Firebase checkRevoked IAM / Identity Toolkit API unavailable on this runtime; falling back to cryptographic JWT verification.'
             );
           }
           decoded = await activeVerifier.verifyIdToken(cleanToken, false);
@@ -427,9 +429,17 @@ export async function verifyFirebaseToken(
   return outcome.ok && outcome.user ? outcome.user : null;
 }
 
-export async function verifyOptionalAppCheck(req: Request): Promise<{
+export interface AppCheckVerifierLike {
+  verifyToken(appCheckToken: string): Promise<unknown>;
+}
+
+export async function verifyOptionalAppCheck(
+  req: Request,
+  customVerifier?: AppCheckVerifierLike
+): Promise<{
   ok: boolean;
   verified: boolean;
+  code?: string;
   error?: string;
 }> {
   const rawHeader = req.headers['x-firebase-appcheck'];
@@ -441,6 +451,7 @@ export async function verifyOptionalAppCheck(req: Request): Promise<{
       return {
         ok: false,
         verified: false,
+        code: 'APP_CHECK_MISSING',
         error: 'Потрібна перевірка безпеки клієнта (Firebase App Check). Оновіть сторінку.',
       };
     }
@@ -448,13 +459,14 @@ export async function verifyOptionalAppCheck(req: Request): Promise<{
   }
 
   try {
-    const appCheck = getAppCheck(getFirebaseAdminApp());
+    const appCheck = customVerifier || getAppCheck(getFirebaseAdminApp());
     await appCheck.verifyToken(token);
     return { ok: true, verified: true };
   } catch {
     return {
       ok: false,
       verified: false,
+      code: 'APP_CHECK_INVALID',
       error: 'Недійсний токен перевірки Firebase App Check.',
     };
   }
@@ -576,16 +588,18 @@ function getFallbackDecryptionKeys(primaryKey: Buffer): Buffer[] {
     addCandidate(deriveAesKey(sessionSecret));
   }
 
-  try {
-    const keyPath = getDataKeyPath();
-    if (fs.existsSync(keyPath)) {
-      const hex = fs.readFileSync(keyPath, 'utf8').trim();
-      if (/^[0-9a-f]{64}$/i.test(hex)) {
-        addCandidate(Buffer.from(hex, 'hex'));
+  if (process.env.REQUIRE_MANAGED_STORE !== 'true' && process.env.NODE_ENV !== 'production') {
+    try {
+      const keyPath = getDataKeyPath();
+      if (fs.existsSync(keyPath)) {
+        const hex = fs.readFileSync(keyPath, 'utf8').trim();
+        if (/^[0-9a-f]{64}$/i.test(hex)) {
+          addCandidate(Buffer.from(hex, 'hex'));
+        }
       }
+    } catch {
+      // Ignore file read errors when scanning fallback keys
     }
-  } catch {
-    // Ignore file read errors when scanning fallback keys
   }
 
   return keys;
@@ -593,6 +607,8 @@ function getFallbackDecryptionKeys(primaryKey: Buffer): Buffer[] {
 
 export function getMasterKey(): Buffer {
   const isProd = process.env.NODE_ENV === 'production';
+  const requireManagedStore = process.env.REQUIRE_MANAGED_STORE === 'true';
+  const statelessEnforced = isProd || requireManagedStore;
 
   const envMaster = process.env.ENCRYPTION_MASTER_KEY?.trim();
   if (envMaster) {
@@ -607,14 +623,20 @@ export function getMasterKey(): Buffer {
 
   const sessionSecret = process.env.SESSION_SECRET?.trim();
   if (sessionSecret) {
-    const minLen = isProd ? 32 : 16;
+    const minLen = statelessEnforced ? 32 : 16;
     if (sessionSecret.length < minLen || isWeakPlaceholderSecret(sessionSecret)) {
       throw new Error(
-        `SESSION_SECRET занадто короткий або слабкий (мінімум ${minLen} символів у ${isProd ? 'production' : 'dev'}).`
+        `SESSION_SECRET занадто короткий або слабкий (мінімум ${minLen} символів у ${statelessEnforced ? 'production' : 'dev'}).`
       );
     }
     cachedMasterKeySource = 'SESSION_SECRET';
     return deriveAesKey(sessionSecret);
+  }
+
+  if (statelessEnforced) {
+    throw new Error(
+      'У production або керованому stateless-режимі обов’язково задайте ENCRYPTION_MASTER_KEY у Secrets (локальний data/.master.key заборонено).'
+    );
   }
 
   if (cachedMasterKey) return cachedMasterKey;
@@ -630,12 +652,6 @@ export function getMasterKey(): Buffer {
       return cachedMasterKey;
     }
     throw new Error('Файл ключа шифрування data/.master.key пошкоджено.');
-  }
-
-  if (isProd) {
-    throw new Error(
-      'У production середовищі не задано ENCRYPTION_MASTER_KEY або SESSION_SECRET (і відсутній data/.master.key). Додайте ENCRYPTION_MASTER_KEY у Secrets перед шифруванням токенів.'
-    );
   }
 
   try {
@@ -654,17 +670,77 @@ export function getMasterKey(): Buffer {
   }
 }
 
-export function getEncryptionStatus(): { configured: boolean; source: string; error?: string } {
+export function getEncryptionStatus(): {
+  configured: boolean;
+  source: string;
+  statelessSafe: boolean;
+  error?: string;
+} {
   try {
     getMasterKey();
-    return { configured: true, source: cachedMasterKeySource || 'configured' };
+    const source = cachedMasterKeySource || 'configured';
+    return {
+      configured: true,
+      source,
+      statelessSafe: source === 'ENCRYPTION_MASTER_KEY' || source === 'SESSION_SECRET',
+    };
   } catch (err) {
     return {
       configured: false,
       source: 'missing',
+      statelessSafe: false,
       error: err instanceof Error ? err.message : 'Encryption key configuration error',
     };
   }
+}
+
+export interface SecurityReadinessReport {
+  statelessReady: boolean;
+  requireManagedStore: boolean;
+  redisConfigured: boolean;
+  encryptionConfigured: boolean;
+  encryptionSource: string;
+  encryptionStatelessSafe: boolean;
+  encryptionError?: string;
+  revocationCheckEnabled: boolean;
+  revocationCheckStrict: boolean;
+  appCheckEnforced: boolean;
+  appCheckSiteKeyConfigured: boolean;
+  projectConfigured: boolean;
+  projectId: string;
+}
+
+export function getSecurityReadiness(): SecurityReadinessReport {
+  const enc = getEncryptionStatus();
+  const project = getFirebaseProjectInfo();
+  const requireManagedStore = process.env.REQUIRE_MANAGED_STORE === 'true';
+  const redisConfigured = Boolean(process.env.REDIS_URL?.trim());
+  const revocationCheckEnabled = process.env.FIREBASE_CHECK_REVOKED !== 'false';
+  const revocationCheckStrict = process.env.FIREBASE_REQUIRE_REVOCATION_CHECK === 'true';
+  const appCheckEnforced = process.env.FIREBASE_APP_CHECK_ENFORCED === 'true';
+  const appCheckSiteKeyConfigured = Boolean(process.env.VITE_FIREBASE_APPCHECK_SITE_KEY?.trim());
+  const statelessReady =
+    redisConfigured &&
+    enc.configured &&
+    enc.statelessSafe &&
+    project.source !== 'missing' &&
+    (!appCheckEnforced || appCheckSiteKeyConfigured);
+
+  return {
+    statelessReady,
+    requireManagedStore,
+    redisConfigured,
+    encryptionConfigured: enc.configured,
+    encryptionSource: enc.source,
+    encryptionStatelessSafe: enc.statelessSafe,
+    ...(enc.error ? { encryptionError: enc.error } : {}),
+    revocationCheckEnabled,
+    revocationCheckStrict,
+    appCheckEnforced,
+    appCheckSiteKeyConfigured,
+    projectConfigured: project.source !== 'missing',
+    projectId: project.projectId,
+  };
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -742,40 +818,11 @@ export function maskSecret(value: string): string {
 }
 
 export function redactSecrets(input: string): string {
-  if (!input) return '';
-  let sanitized = input
-    .replace(/\/bot\d+:[A-Za-z0-9_-]{10,}/gi, '/bot[REDACTED]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}/gi, '$1[REDACTED]')
-    .replace(/([?&](?:access_token|refresh_token|client_secret|key|code|api_key)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/("(?:access_token|refresh_token|client_secret|bot_token|apiKey)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
-
-  const envSecretNames = [
-    'GEMINI_API_KEY',
-    'API_KEY',
-    'TELEGRAM_BOT_TOKEN',
-    'META_APP_SECRET',
-    'META_ACCESS_TOKEN',
-    'TIKTOK_CLIENT_SECRET',
-    'TIKTOK_ACCESS_TOKEN',
-    'IMGBB_API_KEY',
-    'ENCRYPTION_MASTER_KEY',
-    'SESSION_SECRET',
-    'NEXORA_ADMIN_PASSCODE',
-  ];
-
-  for (const envName of envSecretNames) {
-    const val = process.env[envName]?.trim();
-    if (val && val.length >= 8 && sanitized.includes(val)) {
-      sanitized = sanitized.split(val).join('[REDACTED]');
-    }
-  }
-
-  return sanitized;
+  return redactSensitiveText(input);
 }
 
 export function safeLogError(scope: string, err: unknown): void {
-  const msg = err instanceof Error ? err.message : String(err || 'Unknown error');
-  console.error(`[${scope}]`, redactSecrets(msg));
+  logError(scope, err);
 }
 
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {

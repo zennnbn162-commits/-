@@ -1,14 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { consumeRateLimit, getSetting, setSetting } from './db.ts';
+import { httpRequest } from './httpClient.ts';
+import { stateStore } from './stateStore.ts';
 import {
   assertSafeOutboundUrl,
   decryptSecret,
   encryptSecret,
   maskSecret,
   redactSecrets,
-  safeFetchWithRedirects,
 } from './security.ts';
+
+const getSetting = (key: string) => stateStore.getSetting(key);
+const setSetting = (key: string, value: string) => stateStore.setSetting(key, value);
+const consumeRateLimit = (key: string, maxRequests: number, windowMs: number) =>
+  stateStore.consumeRateLimit(key, maxRequests, windowMs);
 
 export interface TelegramConfig {
   token: string;
@@ -170,12 +175,14 @@ async function fetchDirectInstagramAccount(token: string): Promise<{
   error?: string;
 }> {
   try {
-    const res = await fetch(
+    const res = await httpRequest(
       'https://graph.instagram.com/v21.0/me?fields=id,user_id,username,followers_count,media_count',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['graph.instagram.com'],
+        operation: 'instagram.me',
       }
     );
     const data = (await res.json()) as {
@@ -231,10 +238,12 @@ export async function verifyMetaToken(token: string): Promise<{
   }
 
   try {
-    const meRes = await fetch('https://graph.facebook.com/v21.0/me?fields=id,name', {
+    const meRes = await httpRequest('https://graph.facebook.com/v21.0/me?fields=id,name', {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      allowedHosts: ['graph.facebook.com'],
+      operation: 'meta.me',
     });
     const meData = (await meRes.json()) as {
       id?: string;
@@ -302,12 +311,14 @@ async function resolveInstagramBusinessAccount(token: string): Promise<{
   let pagesError = '';
 
   try {
-    const pagesRes = await fetch(
+    const pagesRes = await httpRequest(
       'https://graph.facebook.com/v21.0/me/accounts?fields=id,name,instagram_business_account{id,username,followers_count,media_count}',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['graph.facebook.com'],
+        operation: 'meta.accounts',
       }
     );
     const pagesData = (await pagesRes.json()) as {
@@ -333,12 +344,14 @@ async function resolveInstagramBusinessAccount(token: string): Promise<{
 
   // Fallback for Page Access Tokens: /me IS the Facebook Page
   try {
-    const mePageRes = await fetch(
+    const mePageRes = await httpRequest(
       'https://graph.facebook.com/v21.0/me?fields=id,name,instagram_business_account{id,username,followers_count,media_count}',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(6000),
+        timeoutMs: 6000,
+        allowedHosts: ['graph.facebook.com'],
+        operation: 'meta.me_page',
       }
     );
     if (mePageRes.ok) {
@@ -359,12 +372,14 @@ async function resolveInstagramBusinessAccount(token: string): Promise<{
 
   // Fallback for Meta System Users: assigned Instagram accounts & assigned pages
   try {
-    const assignedIgRes = await fetch(
+    const assignedIgRes = await httpRequest(
       'https://graph.facebook.com/v21.0/me/assigned_instagram_accounts?fields=id,username,followers_count,media_count',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(7000),
+        timeoutMs: 7000,
+        allowedHosts: ['graph.facebook.com'],
+        operation: 'meta.assigned_ig',
       }
     );
     if (assignedIgRes.ok) {
@@ -384,12 +399,14 @@ async function resolveInstagramBusinessAccount(token: string): Promise<{
   }
 
   try {
-    const assignedPagesRes = await fetch(
+    const assignedPagesRes = await httpRequest(
       'https://graph.facebook.com/v21.0/me/assigned_pages?fields=id,name,instagram_business_account{id,username,followers_count,media_count}',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(7000),
+        timeoutMs: 7000,
+        allowedHosts: ['graph.facebook.com'],
+        operation: 'meta.assigned_pages',
       }
     );
     if (assignedPagesRes.ok) {
@@ -410,12 +427,14 @@ async function resolveInstagramBusinessAccount(token: string): Promise<{
 
   // Fallback for Meta Business Portfolio pages when /me/accounts returns empty
   try {
-    const bizRes = await fetch(
+    const bizRes = await httpRequest(
       'https://graph.facebook.com/v21.0/me/businesses?fields=id,name,owned_pages{id,name,instagram_business_account{id,username,followers_count,media_count}}',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(7000),
+        timeoutMs: 7000,
+        allowedHosts: ['graph.facebook.com'],
+        operation: 'meta.businesses',
       }
     );
     if (bizRes.ok) {
@@ -455,10 +474,12 @@ async function resolveInstagramBusinessAccount(token: string): Promise<{
   let missingScopes: string[] = [];
   let hasBusinessManagement = true;
   try {
-    const permRes = await fetch('https://graph.facebook.com/v21.0/me/permissions', {
+    const permRes = await httpRequest('https://graph.facebook.com/v21.0/me/permissions', {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(6000),
+      timeoutMs: 6000,
+      allowedHosts: ['graph.facebook.com'],
+      operation: 'meta.permissions',
     });
     if (permRes.ok) {
       const permData = (await permRes.json()) as {
@@ -512,12 +533,14 @@ export async function verifyTikTokToken(token: string): Promise<{
 }> {
   // 1. Try TikTok Open API v2 (OAuth Login Kit / Content Posting token)
   try {
-    const openRes = await fetch(
+    const openRes = await httpRequest(
       'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name',
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['open.tiktokapis.com'],
+        operation: 'tiktok.user_info',
       }
     );
     const openData = (await openRes.json()) as {
@@ -536,10 +559,12 @@ export async function verifyTikTokToken(token: string): Promise<{
 
   // 2. Fallback: TikTok for Business Marketing API token
   try {
-    const bizRes = await fetch('https://business-api.tiktok.com/open_api/v1.3/user/info/', {
+    const bizRes = await httpRequest('https://business-api.tiktok.com/open_api/v1.3/user/info/', {
       method: 'GET',
       headers: { 'Access-Token': token },
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      allowedHosts: ['business-api.tiktok.com'],
+      operation: 'tiktok.biz_user_info',
     });
     const bizData = (await bizRes.json()) as {
       code?: number;
@@ -619,9 +644,11 @@ export async function verifyTelegramBot(token: string): Promise<{
   error?: string;
 }> {
   try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
+    const res = await httpRequest(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
       method: 'GET',
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      allowedHosts: ['api.telegram.org'],
+      operation: 'telegram.verify',
     });
     const data = (await res.json()) as {
       ok?: boolean;
@@ -672,11 +699,13 @@ export async function detectTelegramChats(overrideToken?: string): Promise<{
   }
 
   try {
-    const res = await fetch(
+    const res = await httpRequest(
       `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?limit=30`,
       {
         method: 'GET',
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.detect_chats',
       }
     );
     interface TgChat {
@@ -774,15 +803,20 @@ export async function sendTelegramMessage(
   }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: targetChat,
-        text: text.slice(0, 4000),
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await httpRequest(
+      `https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendMessage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: targetChat,
+          text: text.slice(0, 4000),
+        }),
+        timeoutMs: 8000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.sendMessage',
+      }
+    );
     const data = (await res.json()) as {
       ok?: boolean;
       description?: string;
@@ -897,9 +931,11 @@ export async function verifyTelegramAdsGroupAccess(
 
   try {
     // 1. Verify bot identity
-    const meRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
+    const meRes = await httpRequest(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
       method: 'GET',
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      allowedHosts: ['api.telegram.org'],
+      operation: 'telegram.ads_getMe',
     });
     const meData = (await meRes.json()) as {
       ok?: boolean;
@@ -921,11 +957,13 @@ export async function verifyTelegramAdsGroupAccess(
     const botUsername = meData.result.username || '';
 
     // 2. Verify bot access to the target group/channel
-    const chatRes = await fetch(
+    const chatRes = await httpRequest(
       `https://api.telegram.org/bot${encodeURIComponent(token)}/getChat?chat_id=${encodeURIComponent(adsChatId)}`,
       {
         method: 'GET',
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.ads_getChat',
       }
     );
     const chatData = (await chatRes.json()) as {
@@ -964,11 +1002,13 @@ export async function verifyTelegramAdsGroupAccess(
     const defaultPerms = chatData.result.permissions;
 
     // 3. Verify bot membership status and posting permissions
-    const memRes = await fetch(
+    const memRes = await httpRequest(
       `https://api.telegram.org/bot${encodeURIComponent(token)}/getChatMember?chat_id=${encodeURIComponent(adsChatId)}&user_id=${encodeURIComponent(String(botUserId))}`,
       {
         method: 'GET',
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.ads_getChatMember',
       }
     );
     const memData = (await memRes.json()) as {
@@ -1227,11 +1267,16 @@ export async function sendTelegramPhotoFile(
     form.append('caption', caption.slice(0, 1024));
     form.append('photo', new Blob([fileBuf], { type: 'image/jpeg' }), path.basename(filePath));
 
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendPhoto`, {
-      method: 'POST',
-      body: form,
-      signal: AbortSignal.timeout(15000),
-    });
+    const res = await httpRequest(
+      `https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendPhoto`,
+      {
+        method: 'POST',
+        body: form,
+        timeoutMs: 15000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.sendPhotoFile',
+      }
+    );
     const data = (await res.json()) as { ok?: boolean; description?: string };
     if (!res.ok || !data.ok) {
       return {
@@ -1300,11 +1345,16 @@ export async function sendTelegramPhotoBuffer(
     }
     form.append('photo', new Blob([fileBuf], { type: mime }), `nexora-offer-banner.${ext}`);
 
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendPhoto`, {
-      method: 'POST',
-      body: form,
-      signal: AbortSignal.timeout(15000),
-    });
+    const res = await httpRequest(
+      `https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendPhoto`,
+      {
+        method: 'POST',
+        body: form,
+        timeoutMs: 15000,
+        allowedHosts: ['api.telegram.org'],
+        operation: 'telegram.sendPhotoBuffer',
+      }
+    );
     const data = (await res.json()) as { ok?: boolean; description?: string };
     if (!res.ok || !data.ok) {
       return {
@@ -1396,10 +1446,12 @@ export async function resolveOrUploadPublicBannerUrl(assetPath: string): Promise
     form.append('image', base64Image);
     form.append('name', path.basename(filePath, path.extname(filePath)));
 
-    const res = await fetch('https://api.imgbb.com/1/upload', {
+    const res = await httpRequest('https://api.imgbb.com/1/upload', {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(20000),
+      timeoutMs: 20000,
+      allowedHosts: ['api.imgbb.com'],
+      operation: 'imgbb.upload_file',
     });
     const data = (await res.json()) as {
       success?: boolean;
@@ -1458,10 +1510,12 @@ export async function uploadBase64BannerToImgbb(
     form.append('image', base64Payload);
     form.append('name', cleanName);
 
-    const res = await fetch('https://api.imgbb.com/1/upload', {
+    const res = await httpRequest('https://api.imgbb.com/1/upload', {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(20000),
+      timeoutMs: 20000,
+      allowedHosts: ['api.imgbb.com'],
+      operation: 'imgbb.upload_base64',
     });
     const data = (await res.json()) as {
       success?: boolean;
@@ -1615,12 +1669,14 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
             : 'Дані синхронізовано з Instagram Business Account.';
 
         const mediaPath = graphHost === 'graph.instagram.com' ? 'me' : encodeURIComponent(ig.id);
-        const mediaRes = await fetch(
+        const mediaRes = await httpRequest(
           `https://${graphHost}/v21.0/${mediaPath}/media?fields=id,caption,like_count,comments_count,timestamp,media_type&limit=5`,
           {
             method: 'GET',
             headers: { Authorization: `Bearer ${metaCfg.token}` },
-            signal: AbortSignal.timeout(8000),
+            timeoutMs: 8000,
+            allowedHosts: ['graph.facebook.com', 'graph.instagram.com'],
+            operation: 'meta.analytics_media',
           }
         );
         if (mediaRes.ok) {
@@ -1651,12 +1707,14 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
 
       // Optional Ads insights if using Facebook Graph API with ads_read
       if (graphHost === 'graph.facebook.com') {
-        const adsRes = await fetch(
+        const adsRes = await httpRequest(
           'https://graph.facebook.com/v21.0/me/adaccounts?fields=id,name,currency,insights.date_preset(last_30d){impressions,clicks,spend}&limit=2',
           {
             method: 'GET',
             headers: { Authorization: `Bearer ${metaCfg.token}` },
-            signal: AbortSignal.timeout(7000),
+            timeoutMs: 7000,
+            allowedHosts: ['graph.facebook.com'],
+            operation: 'meta.analytics_ads',
           }
         );
         if (adsRes.ok) {
@@ -1701,12 +1759,14 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
 
   if (tiktokCfg.token) {
     try {
-      const userRes = await fetch(
+      const userRes = await httpRequest(
         'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,follower_count,likes_count,video_count',
         {
           method: 'GET',
           headers: { Authorization: `Bearer ${tiktokCfg.token}` },
-          signal: AbortSignal.timeout(8000),
+          timeoutMs: 8000,
+          allowedHosts: ['open.tiktokapis.com'],
+          operation: 'tiktok.analytics_user',
         }
       );
       const userData = (await userRes.json()) as {
@@ -1731,7 +1791,7 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
         tiktokResult.videoCount = typeof u.video_count === 'number' ? u.video_count : null;
         tiktokResult.note = 'Дані синхронізовано з TikTok API.';
 
-        const videosRes = await fetch(
+        const videosRes = await httpRequest(
           'https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count',
           {
             method: 'POST',
@@ -1740,7 +1800,9 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({ max_count: 5 }),
-            signal: AbortSignal.timeout(8000),
+            timeoutMs: 8000,
+            allowedHosts: ['open.tiktokapis.com'],
+            operation: 'tiktok.analytics_videos',
           }
         );
         if (videosRes.ok) {
@@ -1877,7 +1939,7 @@ export async function publishSocialPost(input: {
     }
 
     try {
-      const res = await fetch(
+      const res = await httpRequest(
         `https://api.telegram.org/bot${encodeURIComponent(tgCfg.token)}/sendPhoto`,
         {
           method: 'POST',
@@ -1887,7 +1949,9 @@ export async function publishSocialPost(input: {
             photo: mediaUrl,
             caption: caption.slice(0, 1024),
           }),
-          signal: AbortSignal.timeout(12000),
+          timeoutMs: 12000,
+          allowedHosts: ['api.telegram.org'],
+          operation: 'telegram.publish_photo',
         }
       );
       const data = (await res.json()) as {
@@ -1992,14 +2056,14 @@ export async function publishSocialPost(input: {
 
       // SSRF-захищена pre-flight перевірка з валідацією редіректів і DNS
       try {
-        const probeRes = await safeFetchWithRedirects(
-          mediaUrl,
-          {
-            method: 'GET',
-            headers: { Range: 'bytes=0-0' },
-          },
-          { maxRedirects: 3, timeoutMs: 5000 }
-        );
+        const probeRes = await httpRequest(mediaUrl, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-0' },
+          maxRedirects: 3,
+          timeoutMs: 5000,
+          httpsOnly: false,
+          operation: 'instagram.media_probe',
+        });
         const ct = (probeRes.headers.get('content-type') || '').toLowerCase();
         try {
           await probeRes.body?.cancel();
@@ -2036,7 +2100,7 @@ export async function publishSocialPost(input: {
         ? { media_type: 'REELS', video_url: mediaUrl, caption: caption.slice(0, 2200) }
         : { image_url: mediaUrl, caption: caption.slice(0, 2200) };
 
-      const createRes = await fetch(
+      const createRes = await httpRequest(
         `https://${graphHost}/v21.0/${encodeURIComponent(igId)}/media`,
         {
           method: 'POST',
@@ -2045,7 +2109,9 @@ export async function publishSocialPost(input: {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(containerPayload),
-          signal: AbortSignal.timeout(12000),
+          timeoutMs: 12000,
+          allowedHosts: ['graph.facebook.com', 'graph.instagram.com'],
+          operation: 'instagram.create_media',
         }
       );
       const createData = (await createRes.json()) as {
@@ -2069,7 +2135,7 @@ export async function publishSocialPost(input: {
         };
       }
 
-      const publishRes = await fetch(
+      const publishRes = await httpRequest(
         `https://${graphHost}/v21.0/${encodeURIComponent(igId)}/media_publish`,
         {
           method: 'POST',
@@ -2078,7 +2144,9 @@ export async function publishSocialPost(input: {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ creation_id: createData.id }),
-          signal: AbortSignal.timeout(12000),
+          timeoutMs: 12000,
+          allowedHosts: ['graph.facebook.com', 'graph.instagram.com'],
+          operation: 'instagram.publish_media',
         }
       );
       const publishData = (await publishRes.json()) as {
@@ -2114,7 +2182,7 @@ export async function publishSocialPost(input: {
   }
 
   try {
-    const res = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+    const res = await httpRequest('https://open.tiktokapis.com/v2/post/publish/video/init/', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${tiktokCfg.token}`,
@@ -2130,7 +2198,9 @@ export async function publishSocialPost(input: {
           video_url: mediaUrl,
         },
       }),
-      signal: AbortSignal.timeout(12000),
+      timeoutMs: 12000,
+      allowedHosts: ['open.tiktokapis.com'],
+      operation: 'tiktok.publish_video',
     });
 
     const data = (await res.json()) as {

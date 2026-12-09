@@ -441,7 +441,20 @@ export function LeadFinderView({
           return next;
         });
       }
-      setNotice(`Контакт «${p.companyName}» збережено в CRM.`);
+      const wf = created.workflowStatus;
+      if (wf) {
+        setNotice(
+          [
+            `Контакт «${p.companyName}» збережено у CRM`,
+            wf.telegramSent ? 'Telegram надіслано' : `Telegram не надіслано`,
+            wf.crmAutomationOk
+              ? 'автоматизація CRM виконана'
+              : `сповіщення CRM не вдалося`,
+          ].join(' · ')
+        );
+      } else {
+        setNotice(`Контакт «${p.companyName}» збережено в CRM.`);
+      }
       return created.id;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Не вдалося зберегти клієнта у CRM.';

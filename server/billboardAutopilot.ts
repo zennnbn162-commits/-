@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getSetting, setSetting } from './db.ts';
+import { stateStore } from './stateStore.ts';
 import { generateContentPack } from './ai.ts';
 import {
   getBillboardCdnCache,
@@ -12,6 +12,9 @@ import {
   sendTelegramPhotoFile,
 } from './integrations.ts';
 import { isSafeHttpUrl, maskSecret, safeLogError } from './security.ts';
+
+const getSetting = (key: string) => stateStore.getSetting(key);
+const setSetting = (key: string, value: string) => stateStore.setSetting(key, value);
 
 export interface BillboardSlot {
   id: string;
@@ -154,7 +157,6 @@ const DEFAULT_STATE: BillboardAutopilotState = {
 };
 
 let cycleLock = false;
-let schedulerHandle: ReturnType<typeof setInterval> | null = null;
 
 function readState(): BillboardAutopilotState {
   try {
@@ -501,17 +503,10 @@ export async function runBillboardCycle(trigger: 'auto' | 'manual'): Promise<{
   }
 }
 
-export function startBillboardScheduler(): void {
-  if (schedulerHandle) return;
-  schedulerHandle = setInterval(() => {
-    if (cycleLock) return;
-    const state = readState();
-    if (!state.enabled || !state.nextRunAt) return;
-    const dueMs = Date.parse(state.nextRunAt);
-    if (!Number.isFinite(dueMs) || Date.now() < dueMs) return;
-
-    void runBillboardCycle('auto').catch((err) => {
-      safeLogError('BillboardAutopilot', err);
-    });
-  }, 60_000);
+export function isBillboardCycleDue(): boolean {
+  if (cycleLock) return false;
+  const state = readState();
+  if (!state.enabled || !state.nextRunAt) return false;
+  const dueMs = Date.parse(state.nextRunAt);
+  return Number.isFinite(dueMs) && Date.now() >= dueMs;
 }
