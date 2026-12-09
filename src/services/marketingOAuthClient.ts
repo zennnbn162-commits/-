@@ -15,7 +15,7 @@ export interface OAuthCallbackEvent {
 }
 
 export interface PublishSocialPostPayload {
-  platform: 'Instagram' | 'TikTok';
+  platform: 'Instagram' | 'TikTok' | 'Telegram';
   caption: string;
   mediaUrl: string;
   privacyLevel?: 'SELF_ONLY' | 'PUBLIC_TO_EVERYONE';

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Copy, ExternalLink, FileText, Plus, Search, Trash2, X } from 'lucide-react';
 import { formatDateTime, formatUah } from '../../lib/api';
 import { buildContactSendLinks } from '../../lib/contactLinks';
+import { appendStudioSignature, loadStudioBrandCard } from '../../lib/studioBrandCard';
 import {
   addLeadInteraction,
   createInvoice,
@@ -291,9 +292,8 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                         onClick={() => {
                           setSelectedLead(lead);
                           setCrmNotice(null);
-                          setQuickPitch(
-                            `Добрий день${lead.contact_name && lead.contact_name !== lead.company_name ? `, ${lead.contact_name}` : ''}! Це NEXORA DIGITAL LAB.\n\nПо вашому запиту (${lead.company_name}) можемо підготувати рішення під ключ${lead.potential_amount ? ` (орієнтовно від ${formatUah(lead.potential_amount)})` : ''}. Підкажіть, зручно обговорити деталі та показати прототип?`
-                          );
+                          const basePitch = `Добрий день${lead.contact_name && lead.contact_name !== lead.company_name ? `, ${lead.contact_name}` : ''}! Це NEXORA DIGITAL LAB.\n\nПо вашому запиту (${lead.company_name}) можемо підготувати рішення під ключ${lead.potential_amount ? ` (орієнтовно від ${formatUah(lead.potential_amount)})` : ''}. Підкажіть, зручно обговорити деталі та показати прототип?`;
+                          setQuickPitch(appendStudioSignature(basePitch, loadStudioBrandCard()));
                         }}
                         className={`cursor-pointer transition-colors ${
                           active

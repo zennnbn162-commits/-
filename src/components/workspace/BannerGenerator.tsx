@@ -36,7 +36,7 @@ interface BannerGeneratorProps {
     title: string;
     caption: string;
     hashtags: string;
-    platform: 'Instagram' | 'TikTok';
+    platform: 'Instagram' | 'TikTok' | 'Telegram';
     fileName: string;
   }) => Promise<void> | void;
 }
@@ -54,7 +54,7 @@ const RATIO_CONFIG: Record<
   },
   '9:16': {
     label: '9:16 · 1080×1920',
-    platformHint: 'TikTok / Reels / Stories',
+    platformHint: 'Stories / Reels / TikTok Ads',
     width: 1080,
     height: 1920,
     fileTag: '9x16',
@@ -919,7 +919,7 @@ export function BannerGenerator({
         title: headline,
         caption,
         hashtags,
-        platform: ratio === '9:16' ? 'TikTok' : 'Instagram',
+        platform: 'Instagram',
         fileName: `nexora-banner-${RATIO_CONFIG[ratio].fileTag}`,
       });
     } catch (err) {
@@ -1261,6 +1261,11 @@ export function BannerGenerator({
                   ? 'Завантажити банер в ImgBB CDN та підставити в форму публікації'
                   : 'Підставити текст банера в форму публікації (або завантажте JPG)'}
             </button>
+          )}
+          {onUseInPost && ratio === '9:16' && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Вертикальний JPG 9:16 підставляється для <strong>Instagram Stories</strong> (або перемкніть платформу на <strong>Telegram</strong> у формі). Для TikTok API потрібне відео <code className="font-mono">.mp4</code>, а для TikTok Ads Manager файл можна скачати кнопкою «Завантажити JPG» вище.
+            </p>
           )}
         </div>
       </div>

@@ -1,7 +1,31 @@
-import { useEffect, useState } from 'react';
-import { Bot, Check, Copy, ExternalLink, FileCheck2, FileText, Send } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bot,
+  Building2,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCheck2,
+  FileText,
+  Image as ImageIcon,
+  Send,
+} from 'lucide-react';
 import { apiRequest, formatUah } from '../../lib/api';
 import { buildContactSendLinks } from '../../lib/contactLinks';
+import {
+  appendStudioSignature,
+  formatStudioSignature,
+  loadStudioBrandCard,
+  pickRecommendedMiniBanner,
+  PROMO_MINI_BANNERS,
+  renderBrandedMiniBannerToCanvas,
+  saveStudioBrandCard,
+  stripStudioSignature,
+  type StudioBrandCard,
+} from '../../lib/studioBrandCard';
 import {
   addLeadInteraction,
   createInvoice,
@@ -192,12 +216,33 @@ export function SalesAgentView({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedBanner, setCopiedBanner] = useState(false);
+
+  const [brandCard, setBrandCard] = useState<StudioBrandCard>(() => loadStudioBrandCard());
+  const [brandPanelOpen, setBrandPanelOpen] = useState(false);
+  const [includeSignature, setIncludeSignature] = useState(true);
+  const [attachBanner, setAttachBanner] = useState(true);
+  const miniBannerCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    Promise.all([fetchLeads(), fetchAllServices()])
-      .then(([list, srvList]) => {
+    Promise.all([
+      fetchLeads(),
+      fetchAllServices(),
+      apiRequest<{ landingUrl?: string }>('/api/billboard/autopilot', { token }).catch(() => null),
+    ])
+      .then(([list, srvList, bbStatus]) => {
         setLeads(list);
         setServices(srvList.filter((s) => s.is_active === 1));
+        if (bbStatus?.landingUrl) {
+          setBrandCard((prev) => {
+            const next = loadStudioBrandCard(bbStatus.landingUrl);
+            if (!prev.phones && next.websiteUrl !== prev.websiteUrl) {
+              saveStudioBrandCard(next);
+              return next;
+            }
+            return prev;
+          });
+        }
         if (initialLeadId) {
           setSelectedLeadId(initialLeadId);
         } else if (list.length > 0 && !selectedLeadId) {
@@ -212,14 +257,55 @@ export function SalesAgentView({
 
   const currentLead = leads.find((l) => l.id === selectedLeadId);
 
+  const activeMiniBanner = useMemo(() => {
+    const hint = [
+      currentLead?.category || '',
+      currentLead?.company_name || '',
+      currentLead?.needs || '',
+      ...(result?.recommendedServices || []),
+    ].join(' ');
+    return pickRecommendedMiniBanner(hint, brandCard.promoBannerId);
+  }, [currentLead, result, brandCard.promoBannerId]);
+
+  useEffect(() => {
+    const canvas = miniBannerCanvasRef.current;
+    if (!canvas || !result) return;
+    renderBrandedMiniBannerToCanvas(canvas, {
+      card: brandCard,
+      banner: activeMiniBanner,
+      offerTitle: result.recommendedServices[0] || activeMiniBanner.defaultOffer,
+      clientName: currentLead?.company_name,
+      budgetLabel: result.estimatedBudgetUah
+        ? `Від ${formatUah(result.estimatedBudgetUah)}`
+        : undefined,
+    });
+  }, [result, brandCard, activeMiniBanner, currentLead]);
+
+  function applySignatureIfEnabled(text: string, enabled = includeSignature, card = brandCard): string {
+    return enabled ? appendStudioSignature(text, card) : stripStudioSignature(text);
+  }
+
+  function updateBrandCardField(patch: Partial<StudioBrandCard>) {
+    setBrandCard((prev) => {
+      const next = { ...prev, ...patch };
+      saveStudioBrandCard(next);
+      if (includeSignature) {
+        setOutreachDraft((draft) =>
+          draft.trim() ? appendStudioSignature(draft, next) : draft
+        );
+      }
+      return next;
+    });
+  }
+
   function handleApplyCampaignTemplate() {
     if (!currentLead) return;
     setError(null);
     const tplResult = buildCampaignTemplateResult(currentLead, services);
     setResult(tplResult);
-    setOutreachDraft(tplResult.outreachMessage);
+    setOutreachDraft(applySignatureIfEnabled(tplResult.outreachMessage));
     setStatusMessage(
-      `Підставлено готовий шаблон кампанії для «${currentLead.company_name}» (без AI). Відредагуйте за потреби, збережіть КП у CRM або надішліть повідомлення.`
+      `Підставлено готовий шаблон кампанії для «${currentLead.company_name}» з контактами студії та міні-банером. Відредагуйте за потреби та надішліть.`
     );
   }
 
@@ -255,7 +341,7 @@ export function SalesAgentView({
         await updateLead(selectedLeadId, { ai_analysis: normalized.needsAnalysis });
       }
       setResult(normalized);
-      setOutreachDraft(normalized.outreachMessage);
+      setOutreachDraft(applySignatureIfEnabled(normalized.outreachMessage));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Помилка AI Sales Agent.');
     } finally {
@@ -278,9 +364,9 @@ export function SalesAgentView({
         leadId: selectedLeadId,
         title: proposalTitle,
         totalAmount: result.estimatedBudgetUah || 14000,
-        aiProposalText: result.commercialProposal || '',
+        aiProposalText: applySignatureIfEnabled(result.commercialProposal || ''),
       });
-      setStatusMessage('Комерційну пропозицію та рахунок збережено в CRM.');
+      setStatusMessage('Комерційну пропозицію (з контактами студії) та рахунок збережено в CRM.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Помилка створення рахунку.');
     }
@@ -290,6 +376,10 @@ export function SalesAgentView({
     if (!selectedLeadId || !currentLead || !outreachDraft.trim()) return;
     setError(null);
     try {
+      const bannerDataUrl =
+        attachBanner && miniBannerCanvasRef.current
+          ? miniBannerCanvasRef.current.toDataURL('image/jpeg', 0.9)
+          : '';
       const res = await apiRequest<{ deliveryNote: string }>('/api/ai/send-outreach', {
         method: 'POST',
         token,
@@ -299,6 +389,8 @@ export function SalesAgentView({
           message: outreachDraft,
           confirmed: true,
           channel: 'Telegram',
+          bannerImagePath: attachBanner ? activeMiniBanner.imagePath : '',
+          bannerDataUrl,
         },
       });
       await addLeadInteraction(selectedLeadId, {
@@ -321,9 +413,49 @@ export function SalesAgentView({
 
   function handleCopyProposal() {
     if (!result) return;
-    navigator.clipboard.writeText(result.commercialProposal);
+    navigator.clipboard.writeText(applySignatureIfEnabled(result.commercialProposal));
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  }
+
+  async function handleCopyMiniBannerImage() {
+    const canvas = miniBannerCanvasRef.current;
+    if (!canvas) return;
+    setError(null);
+    try {
+      if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+        throw new Error('ClipboardItem unsupported');
+      }
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) throw new Error('Blob failed');
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      setCopiedBanner(true);
+      setStatusMessage('Міні-банер скопійовано як картинку — натисніть Ctrl+V у Telegram / WhatsApp / Viber.');
+      setTimeout(() => setCopiedBanner(false), 2000);
+    } catch {
+      handleDownloadMiniBanner();
+      setStatusMessage(
+        'Ваш браузер не дозволяє копіювати зображення напряму в буфер — міні-банер одразу збережено як файл JPG.'
+      );
+    }
+  }
+
+  function handleDownloadMiniBanner() {
+    const canvas = miniBannerCanvasRef.current;
+    if (!canvas) return;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    const slug = (currentLead?.company_name || 'nexora')
+      .toLowerCase()
+      .replace(/[^a-z0-9а-яіїєґ]+/gi, '-')
+      .slice(0, 30);
+    link.download = `nexora-kp-banner-${slug}.jpg`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }
 
   return (
@@ -405,6 +537,137 @@ export function SalesAgentView({
         </div>
       </div>
 
+      {/* Studio Business Card & Auto-Signature Settings */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] overflow-hidden">
+        <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <Building2 className="w-4 h-4 text-cyan-500 shrink-0" />
+            <span className="font-bold text-slate-900 dark:text-white">
+              Автопідпис студії у КП та повідомленнях:
+            </span>
+            <span className="text-slate-500 dark:text-slate-400">
+              {brandCard.websiteUrl || 'сайт'} ·{' '}
+              {brandCard.phones ? brandCard.phones : 'телефон ще не вказано'} · {brandCard.telegram}
+            </span>
+            {!brandCard.phones.trim() && (
+              <button
+                type="button"
+                onClick={() => setBrandPanelOpen(true)}
+                className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold text-[11px] cursor-pointer"
+              >
+                + Додати ваш номер телефону
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeSignature}
+                onChange={(e) => {
+                  const nextVal = e.target.checked;
+                  setIncludeSignature(nextVal);
+                  setOutreachDraft((prev) =>
+                    prev.trim()
+                      ? nextVal
+                        ? appendStudioSignature(prev, brandCard)
+                        : stripStudioSignature(prev)
+                      : prev
+                  );
+                }}
+                className="rounded border-slate-400"
+              />
+              Додавати сайт і контакти автоматично
+            </label>
+            <button
+              type="button"
+              onClick={() => setBrandPanelOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-cyan-500 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              {brandPanelOpen ? 'Згорнути візитку' : 'Налаштувати візитку'}
+              {brandPanelOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+
+        {brandPanelOpen && (
+          <div className="px-5 pb-5 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3 bg-slate-50/70 dark:bg-[#060A14]/60">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Назва студії
+                </label>
+                <input
+                  type="text"
+                  value={brandCard.companyName}
+                  onChange={(e) => updateBrandCardField({ companyName: e.target.value })}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Наш сайт (для посилання у КП)
+                </label>
+                <input
+                  type="text"
+                  value={brandCard.websiteUrl}
+                  onChange={(e) => updateBrandCardField({ websiteUrl: e.target.value })}
+                  placeholder="https://..."
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Номери телефонів (Viber / WhatsApp)
+                </label>
+                <input
+                  type="text"
+                  value={brandCard.phones}
+                  onChange={(e) => updateBrandCardField({ phones: e.target.value })}
+                  placeholder="+380 67 000 00 00"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Telegram & Instagram
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={brandCard.telegram}
+                    onChange={(e) => updateBrandCardField({ telegram: e.target.value })}
+                    placeholder="@bot"
+                    className="w-1/2 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs font-mono text-slate-900 dark:text-white"
+                  />
+                  <input
+                    type="text"
+                    value={brandCard.instagram}
+                    onChange={(e) => updateBrandCardField({ instagram: e.target.value })}
+                    placeholder="@inst"
+                    className="w-1/2 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs font-mono text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Email студії
+                </label>
+                <input
+                  type="email"
+                  value={brandCard.email}
+                  onChange={(e) => updateBrandCardField({ email: e.target.value })}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-xs font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Дані зберігаються автоматично і підставляються як у текст при натисканні «Вставити КП у повідомлення», так і на візуальний міні-банер нижче.
+            </p>
+          </div>
+        )}
+      </div>
+
       {error && (
         <div className="p-4 rounded-xl border border-red-500/40 bg-red-500/10 text-sm text-red-600 dark:text-red-300">
           {error}
@@ -438,7 +701,9 @@ export function SalesAgentView({
               </div>
 
               <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800 text-sm text-slate-700 dark:text-slate-200 whitespace-pre-line leading-relaxed">
-                {result.commercialProposal || 'Комерційну пропозицію не сформовано.'}
+                {result.commercialProposal
+                  ? applySignatureIfEnabled(result.commercialProposal)
+                  : 'Комерційну пропозицію не сформовано.'}
               </div>
 
               <div className="flex flex-wrap items-center justify-end gap-3">
@@ -446,8 +711,12 @@ export function SalesAgentView({
                   type="button"
                   onClick={() => {
                     if (!result?.commercialProposal) return;
-                    setOutreachDraft(result.commercialProposal);
-                    setStatusMessage('Текст повної КП підставлено у повідомлення клієнту нижче.');
+                    setOutreachDraft(applySignatureIfEnabled(result.commercialProposal));
+                    setStatusMessage(
+                      includeSignature
+                        ? 'Повну КП разом із сайтом, телефонами та контактами студії підставлено в повідомлення нижче.'
+                        : 'Текст повної КП підставлено у повідомлення клієнту нижче.'
+                    );
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 text-xs font-semibold hover:bg-cyan-500/20 cursor-pointer"
                 >
@@ -478,18 +747,113 @@ export function SalesAgentView({
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
                   Повідомлення клієнту (відправка та фіксація в CRM)
                 </h2>
-                {currentLead?.contact_info && (
-                  <span className="text-xs font-mono text-cyan-600 dark:text-cyan-400">
-                    Контакт: {currentLead.contact_info}
-                  </span>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOutreachDraft((prev) =>
+                        prev.trim()
+                          ? appendStudioSignature(prev, brandCard)
+                          : formatStudioSignature(brandCard)
+                      );
+                      setStatusMessage('Контакти та сайт студії додано в кінець повідомлення.');
+                    }}
+                    className="px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300 cursor-pointer"
+                  >
+                    + Додати контакти студії
+                  </button>
+                  {currentLead?.contact_info && (
+                    <span className="text-xs font-mono text-cyan-600 dark:text-cyan-400">
+                      Контакт: {currentLead.contact_info}
+                    </span>
+                  )}
+                </div>
               </div>
               <textarea
-                rows={4}
+                rows={8}
                 value={outreachDraft}
                 onChange={(e) => setOutreachDraft(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-sm text-slate-900 dark:text-white"
               />
+
+              {/* Branded Mini-Banner / Business Card Preview */}
+              <div className="p-4 rounded-xl border border-cyan-500/30 bg-slate-50 dark:bg-[#060A14] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+                    <ImageIcon className="w-4 h-4 text-cyan-500" />
+                    Промо-мінібанер / візитка до цієї пропозиції
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={attachBanner}
+                      onChange={(e) => setAttachBanner(e.target.checked)}
+                      className="rounded border-slate-400"
+                    />
+                    Додавати при відправці в Telegram
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => updateBrandCardField({ promoBannerId: 'auto' })}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold border cursor-pointer ${
+                      brandCard.promoBannerId === 'auto'
+                        ? 'border-cyan-500 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Авто під нішу
+                  </button>
+                  {PROMO_MINI_BANNERS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateBrandCardField({ promoBannerId: opt.id })}
+                      className={`px-2.5 py-1 rounded text-[11px] font-semibold border cursor-pointer ${
+                        brandCard.promoBannerId === opt.id
+                          ? 'border-cyan-500 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0C1322] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                  <div className="sm:col-span-7">
+                    <canvas
+                      ref={miniBannerCanvasRef}
+                      className="w-full h-auto rounded-lg border border-slate-300 dark:border-slate-700 shadow-sm"
+                    />
+                  </div>
+                  <div className="sm:col-span-5 space-y-2">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Месенджери не вміють вставляти картинку всередину звичайного текстового поля, тому банер формується окремою карткою з вашим сайтом і номером. Натисніть «Копіювати банер» і вставте (<code className="font-mono">Ctrl+V</code>) у чат після тексту.
+                    </p>
+                    <div className="flex flex-col gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleCopyMiniBannerImage}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        {copiedBanner ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedBanner ? 'Картинку скопійовано!' : 'Копіювати банер (картинку)'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadMiniBanner}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-cyan-500 bg-white dark:bg-[#0C1322] text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5 text-cyan-500" />
+                        Завантажити банер (JPG)
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
               {(() => {
                 const {
                   tgHref,

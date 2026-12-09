@@ -1254,6 +1254,79 @@ export async function sendTelegramPhotoFile(
   }
 }
 
+export async function sendTelegramPhotoBuffer(
+  imageDataUrl: string,
+  caption: string,
+  overrideChatId?: string
+): Promise<{ sent: boolean; reason?: string }> {
+  const cfg = resolveTelegramConfig();
+  const targetChat = (overrideChatId || cfg.chatId || '').trim();
+  if (!cfg.token) {
+    return { sent: false, reason: 'TELEGRAM_BOT_TOKEN не налаштований.' };
+  }
+  if (!targetChat) {
+    return { sent: false, reason: 'TELEGRAM_ADMIN_CHAT_ID не вказаний.' };
+  }
+  const botId = getBotIdFromToken(cfg.token);
+  if (botId && targetChat === botId) {
+    return {
+      sent: false,
+      reason: `Ви вказали ID самого бота (${botId}). Бот не може надсилати повідомлення сам собі.`,
+    };
+  }
+
+  const raw = imageDataUrl.trim();
+  const match = raw.match(/^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match || match[2].length < 100 || match[2].length > 3_500_000) {
+    return { sent: false, reason: 'Некоректний або завеликий файл банера.' };
+  }
+  const mime = match[1].toLowerCase() === 'png' ? 'image/png' : 'image/jpeg';
+  const ext = mime === 'image/png' ? 'png' : 'jpg';
+  const fileBuf = Buffer.from(match[2], 'base64');
+
+  const rl = consumeRateLimit('tg_outbound_global', 25, 60_000);
+  if (!rl.allowed) {
+    return {
+      sent: false,
+      reason: `Перевищено ліміт відправки сповіщень Telegram. Повторіть через ${rl.retryAfterSec} с.`,
+    };
+  }
+
+  try {
+    const form = new FormData();
+    form.append('chat_id', targetChat);
+    if (caption.trim()) {
+      form.append('caption', caption.trim().slice(0, 1024));
+    }
+    form.append('photo', new Blob([fileBuf], { type: mime }), `nexora-offer-banner.${ext}`);
+
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.token)}/sendPhoto`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await res.json()) as { ok?: boolean; description?: string };
+    if (!res.ok || !data.ok) {
+      return {
+        sent: false,
+        reason: formatTelegramApiError(
+          res.status,
+          data.description,
+          'Telegram sendPhoto повернув помилку.'
+        ),
+      };
+    }
+    return { sent: true };
+  } catch (err) {
+    return {
+      sent: false,
+      reason: redactSecrets(
+        err instanceof Error ? err.message : 'Помилка відправки фото в Telegram.'
+      ),
+    };
+  }
+}
+
 export function resolveImgbbApiKey(): { key: string; source: 'env' | 'workspace' | 'none' } {
   const envKey = process.env.IMGBB_API_KEY?.trim() || '';
   const storedEnc = getSetting('imgbb_api_key_enc');
@@ -1710,7 +1783,7 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
 }
 
 export async function publishSocialPost(input: {
-  platform: 'Instagram' | 'TikTok';
+  platform: 'Instagram' | 'TikTok' | 'Telegram';
   caption: string;
   mediaUrl?: string;
   privacyLevel?: 'SELF_ONLY' | 'PUBLIC_TO_EVERYONE';
@@ -1720,6 +1793,131 @@ export async function publishSocialPost(input: {
 
   if (!caption) {
     return { ok: false, error: 'Текст публікації не може бути порожнім.' };
+  }
+
+  if (input.platform === 'Telegram') {
+    const tgCfg = resolveTelegramConfig();
+    if (!tgCfg.token) {
+      return {
+        ok: false,
+        error: 'Telegram-бота не підключено. Налаштуйте TELEGRAM_BOT_TOKEN у розділі «Реклама та інтеграції».',
+      };
+    }
+    if (!tgCfg.adsChatId) {
+      return {
+        ok: false,
+        error: 'Не вказано Chat ID рекламної групи Telegram для публікації.',
+      };
+    }
+    if (!tgCfg.adsChatVerified) {
+      return {
+        ok: false,
+        error:
+          tgCfg.adsLastError ||
+          'Рекламну групу Telegram не підтверджено. Спочатку виконайте «Тест рекламної групи» у панелі Автопілоту білборду.',
+      };
+    }
+
+    const botId = getBotIdFromToken(tgCfg.token);
+    if (botId && tgCfg.adsChatId === botId) {
+      return {
+        ok: false,
+        error: `ID ${tgCfg.adsChatId} належить самому боту. Вкажіть ID рекламної групи або каналу.`,
+      };
+    }
+
+    if (!mediaUrl) {
+      const textRes = await sendTelegramMessage(caption, tgCfg.adsChatId);
+      if (!textRes.sent) {
+        return {
+          ok: false,
+          error: textRes.reason || 'Не вдалося надіслати публікацію в рекламну групу Telegram.',
+        };
+      }
+      return {
+        ok: true,
+        remoteId: textRes.messageId ? String(textRes.messageId) : '',
+        message: `Публікацію успішно надіслано в рекламну групу Telegram (${tgCfg.adsChatId}).`,
+      };
+    }
+
+    const localAssetMatch = mediaUrl.match(
+      /(\/src\/assets\/images\/[a-zA-Z0-9_.-]+\.(?:jpg|jpeg|png))/i
+    );
+    if (localAssetMatch) {
+      const photoRes = await sendTelegramPhotoFile(localAssetMatch[1], caption, tgCfg.adsChatId);
+      if (!photoRes.sent) {
+        return {
+          ok: false,
+          error: photoRes.reason || 'Не вдалося надіслати банер у рекламну групу Telegram.',
+        };
+      }
+      return {
+        ok: true,
+        message: `Банер із підписом успішно опубліковано в рекламній групі Telegram (${tgCfg.adsChatId}).`,
+      };
+    }
+
+    try {
+      await assertSafeOutboundUrl(mediaUrl, { httpsOnly: true });
+    } catch {
+      return {
+        ok: false,
+        error:
+          'Для фото в Telegram вкажіть публічне HTTPS-посилання на зображення, локальний банер або залиште поле медіа порожнім для текстового посту.',
+      };
+    }
+
+    const rl = consumeRateLimit('tg_outbound_global', 25, 60_000);
+    if (!rl.allowed) {
+      return {
+        ok: false,
+        error: `Перевищено ліміт відправки сповіщень Telegram. Повторіть через ${rl.retryAfterSec} с.`,
+      };
+    }
+
+    try {
+      const res = await fetch(
+        `https://api.telegram.org/bot${encodeURIComponent(tgCfg.token)}/sendPhoto`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: tgCfg.adsChatId,
+            photo: mediaUrl,
+            caption: caption.slice(0, 1024),
+          }),
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        description?: string;
+        result?: { message_id?: number };
+      };
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: formatTelegramApiError(
+            res.status,
+            data.description,
+            'Telegram API відхилив публікацію фото в рекламну групу.'
+          ),
+        };
+      }
+      return {
+        ok: true,
+        remoteId: data.result?.message_id ? String(data.result.message_id) : '',
+        message: `Банер успішно опубліковано в рекламній групі Telegram (${tgCfg.adsChatId}).`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: redactSecrets(
+          err instanceof Error ? err.message : 'Помилка мережі при публікації в Telegram.'
+        ),
+      };
+    }
   }
 
   // Автоматично перетворюємо локальний шлях банера (/src/assets/images/*.jpg) на публічний CDN URL
@@ -1734,6 +1932,17 @@ export async function publishSocialPost(input: {
         };
       }
       mediaUrl = resolved.url;
+    }
+  }
+
+  if (input.platform === 'TikTok') {
+    const cleanMediaPath = mediaUrl.split('?')[0].split('#')[0];
+    if (/^https:\/\//i.test(mediaUrl) && /\.(jpe?g|png|webp|gif|bmp|svg)$/i.test(cleanMediaPath)) {
+      return {
+        ok: false,
+        error:
+          'TikTok Content Posting API приймає лише відеофайли (.mp4 / .mov) за публічним HTTPS-посиланням і не публікує статичні зображення (.jpg / .png). Для фотобанерів оберіть Instagram або Telegram.',
+      };
     }
   }
 

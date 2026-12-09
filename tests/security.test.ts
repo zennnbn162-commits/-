@@ -1232,3 +1232,147 @@ test('Telegram ads group (-1004336110025) stays isolated from personal Radar cha
     }
   }
 });
+
+test('Marketing Hub publish rejects static images on TikTok and gates Telegram posts strictly to verified adsChatId', async () => {
+  const projectInfo = securityMod.getFirebaseProjectInfo();
+  const mockVerifier = {
+    async verifyIdToken(token: string) {
+      if (token === 'admin-valid-token') {
+        return {
+          uid: 'admin-uid-mh',
+          email: securityMod.ADMIN_EMAIL,
+          email_verified: true,
+          aud: projectInfo.projectId,
+          iss: `https://securetoken.google.com/${projectInfo.projectId}`,
+        };
+      }
+      throw Object.assign(new Error('Invalid token'), { code: 'auth/argument-error' });
+    },
+  };
+
+  const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevTgChat = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  const prevTtToken = process.env.TIKTOK_ACCESS_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = '9287954677:TestBotTokenValue';
+  process.env.TELEGRAM_ADMIN_CHAT_ID = '8873150893';
+  process.env.TIKTOK_ACCESS_TOKEN = 'tiktok-test-token';
+  dbMod.setSetting('telegram_admin_chat_id', '8873150893');
+  dbMod.setSetting('telegram_ads_chat_id', '-1004336110025');
+  dbMod.setSetting('telegram_ads_verified_chat_id', '');
+  dbMod.setSetting('telegram_ads_verified_at', '');
+  const originalFetch = globalThis.fetch;
+
+  const authedApp = await serverMod.createNexoraApp({
+    withVite: false,
+    firebaseVerifier: mockVerifier,
+  });
+  let testServer: http.Server | null = null;
+  const sentTargets: string[] = [];
+
+  try {
+    const testBaseUrl = await new Promise<string>((resolve) => {
+      testServer = authedApp.listen(0, '127.0.0.1', () => {
+        const addr = testServer!.address() as AddressInfo;
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    // 1. Static .jpg/.png URL must be rejected for TikTok before hitting TikTok API
+    const ttJpgRes = await fetch(`${testBaseUrl}/api/integrations/marketing/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        platform: 'TikTok',
+        caption: 'Банер 9:16',
+        mediaUrl: 'https://i.ibb.co/example/banner-9x16.jpg',
+      }),
+    });
+    assert.equal(ttJpgRes.status, 400);
+    const ttJpgJson = (await ttJpgRes.json()) as { error?: string };
+    assert.match(ttJpgJson.error || '', /\.mp4|статичних зображень/i);
+
+    // 2. Unverified Telegram ads group must fail closed and NEVER send to personal chatId
+    const tgBlockedRes = await fetch(`${testBaseUrl}/api/integrations/marketing/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        platform: 'Telegram',
+        caption: 'Тестовий пост у Telegram',
+        mediaUrl: '',
+      }),
+    });
+    assert.equal(tgBlockedRes.status, 400);
+    const tgBlockedJson = (await tgBlockedRes.json()) as { error?: string };
+    assert.match(tgBlockedJson.error || '', /не підтверджено/i);
+    assert.equal(sentTargets.length, 0);
+
+    // 3. Verified Telegram ads group publishes strictly to -1004336110025 (text + local banner)
+    dbMod.setSetting('telegram_ads_verified_chat_id', '-1004336110025');
+    dbMod.setSetting('telegram_ads_verified_at', new Date().toISOString());
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.telegram.org/')) {
+        let chatTarget = '';
+        if (typeof init?.body === 'string') {
+          chatTarget = String((JSON.parse(init.body) as { chat_id?: string }).chat_id || '');
+        } else if (init?.body instanceof FormData) {
+          chatTarget = String(init.body.get('chat_id') || '');
+        }
+        sentTargets.push(chatTarget);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    const tgTextRes = await fetch(`${testBaseUrl}/api/integrations/marketing/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        platform: 'Telegram',
+        caption: 'Офіційний пост у рекламну групу NEXORA',
+        mediaUrl: '',
+      }),
+    });
+    assert.equal(tgTextRes.status, 200);
+    assert.equal(sentTargets.at(-1), '-1004336110025');
+
+    const tgPhotoRes = await fetch(`${testBaseUrl}/api/integrations/marketing/publish`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-valid-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        platform: 'Telegram',
+        caption: 'Банер NEXORA BotCraft у Telegram',
+        mediaUrl: '/src/assets/images/nexora_botcraft_ad_1795650410861.jpg',
+      }),
+    });
+    assert.equal(tgPhotoRes.status, 200);
+    assert.equal(sentTargets.at(-1), '-1004336110025');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    if (prevTgChat === undefined) delete process.env.TELEGRAM_ADMIN_CHAT_ID;
+    else process.env.TELEGRAM_ADMIN_CHAT_ID = prevTgChat;
+    if (prevTtToken === undefined) delete process.env.TIKTOK_ACCESS_TOKEN;
+    else process.env.TIKTOK_ACCESS_TOKEN = prevTtToken;
+    if (testServer) {
+      await new Promise<void>((resolve) => testServer!.close(() => resolve()));
+    }
+  }
+});

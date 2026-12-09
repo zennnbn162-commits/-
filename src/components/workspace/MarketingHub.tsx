@@ -97,6 +97,26 @@ const NEXORA_AD_CREATIVES = [
   },
 ] as const;
 
+const MEDIA_URL_STORAGE_KEY = 'nexora_marketing_media_urls';
+
+function loadStoredMediaUrls(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(MEDIA_URL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.trim()) {
+        clean[k] = v.trim();
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
 export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
   const [analytics, setAnalytics] = useState<SocialMarketingAnalytics | null>(null);
@@ -115,10 +135,10 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
   const [showMetaHelp, setShowMetaHelp] = useState(false);
   const [showTikTokHelp, setShowTikTokHelp] = useState(false);
 
-  const [platformFilter, setPlatformFilter] = useState<'Усі' | 'Instagram' | 'TikTok'>('Усі');
+  const [platformFilter, setPlatformFilter] = useState<'Усі' | 'Instagram' | 'TikTok' | 'Telegram'>('Усі');
 
   const [postForm, setPostForm] = useState({
-    platform: 'Instagram' as 'Instagram' | 'TikTok',
+    platform: 'Instagram' as 'Instagram' | 'TikTok' | 'Telegram',
     title: '',
     caption: '',
     hashtags: '#nexora #botcraft #бізнес',
@@ -127,7 +147,17 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
     scheduledDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
   });
   const [publishingId, setPublishingId] = useState<string | null>(null);
-  const [publishUrlByItem, setPublishUrlByItem] = useState<Record<string, string>>({});
+  const [publishUrlByItem, setPublishUrlByItem] = useState<Record<string, string>>(() =>
+    loadStoredMediaUrls()
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MEDIA_URL_STORAGE_KEY, JSON.stringify(publishUrlByItem));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [publishUrlByItem]);
 
   const [billboard, setBillboard] = useState<BillboardAutopilotStatus | null>(null);
   const [tgAdsChatInput, setTgAdsChatInput] = useState('');
@@ -447,11 +477,17 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
     setError(null);
     setNotice(null);
     try {
+      const contentType =
+        postForm.platform === 'TikTok'
+          ? 'Коротке відео'
+          : postForm.platform === 'Telegram'
+            ? 'Рекламний пост'
+            : 'Допис / Reels';
       const id = await createContentItem({
         title: postForm.title,
         topic: postForm.title,
         platform: postForm.platform,
-        content_type: postForm.platform === 'TikTok' ? 'Коротке відео' : 'Допис / Reels',
+        content_type: contentType,
         body: postForm.caption,
         hashtags: postForm.hashtags,
         scheduled_date: postForm.scheduledDate,
@@ -488,11 +524,17 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
         },
         token
       );
+      const contentType =
+        postForm.platform === 'TikTok'
+          ? 'Коротке відео'
+          : postForm.platform === 'Telegram'
+            ? 'Рекламний пост'
+            : 'Допис / Reels';
       const createdId = await createContentItem({
         title: postForm.title.trim() || `${postForm.platform}: Автопублікація`,
         topic: postForm.title.trim() || 'Marketing Hub',
         platform: postForm.platform,
-        content_type: postForm.platform === 'TikTok' ? 'Коротке відео' : 'Допис / Reels',
+        content_type: contentType,
         body: postForm.caption,
         hashtags: postForm.hashtags,
         scheduled_date: new Date().toISOString().slice(0, 10),
@@ -509,7 +551,12 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
   }
 
   async function handlePublishExisting(item: ContentItem) {
-    const platform = item.platform === 'TikTok' ? 'TikTok' : 'Instagram';
+    const platform: 'Instagram' | 'TikTok' | 'Telegram' =
+      item.platform === 'TikTok'
+        ? 'TikTok'
+        : item.platform === 'Telegram'
+          ? 'Telegram'
+          : 'Instagram';
     const mediaUrl = (publishUrlByItem[item.id] || postForm.mediaUrl || '').trim();
     setError(null);
     setNotice(null);
@@ -547,6 +594,12 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
   async function handleDeletePost(id: string) {
     try {
       await deleteContentItem(id);
+      setPublishUrlByItem((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       await loadAll(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не вдалося видалити публікацію.');
@@ -582,7 +635,20 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
     const totalClicks = campaigns.reduce((acc, c) => acc + (c.clicks || 0), 0);
     const totalConversions = campaigns.reduce((acc, c) => acc + (c.conversions || 0), 0);
     const totalSpent = campaigns.reduce((acc, c) => acc + (c.spent || 0), 0);
-    const ctr = totalImpressions > 0 ? ((totalClicks / totalImpressions) * 100).toFixed(2) : '0.00';
+
+    const hasLiveMetaAds =
+      analytics?.meta.adImpressions30d !== null &&
+      analytics?.meta.adImpressions30d !== undefined;
+    const displayedImpressions = hasLiveMetaAds
+      ? (analytics?.meta.adImpressions30d ?? 0)
+      : totalImpressions;
+    const displayedClicks = hasLiveMetaAds
+      ? (analytics?.meta.adClicks30d ?? totalClicks)
+      : totalClicks;
+    const displayedCtr =
+      displayedImpressions > 0
+        ? ((displayedClicks / displayedImpressions) * 100).toFixed(2)
+        : '0.00';
 
     const igCount = contentItems.filter((i) => i.platform === 'Instagram').length;
     const ttCount = contentItems.filter((i) => i.platform === 'TikTok').length;
@@ -603,7 +669,10 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       totalClicks,
       totalConversions,
       totalSpent,
-      ctr,
+      hasLiveMetaAds,
+      displayedImpressions,
+      displayedClicks,
+      displayedCtr,
       igCount,
       ttCount,
       tgCount,
@@ -612,7 +681,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       metaAdSpent,
       tiktokAdSpent,
     };
-  }, [integrations, campaigns, contentItems]);
+  }, [integrations, analytics, campaigns, contentItems]);
 
   const maxChannelPosts = Math.max(1, metrics.igCount, metrics.ttCount, metrics.tgCount);
   const marketingRules = rules.filter(
@@ -690,7 +759,8 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
             {metrics.connectedSocialCount} / 2
           </div>
           <div className="mt-1 text-xs text-cyan-600 dark:text-cyan-400">
-            Meta (Instagram) + TikTok
+            Meta + TikTok · TG-бот:{' '}
+            {integrations?.telegram.connected ? 'підкл.' : 'не підкл.'}
           </div>
         </div>
 
@@ -708,16 +778,13 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
 
         <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322]">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Покази та трафік кампаній
+            {metrics.hasLiveMetaAds ? 'Покази Meta Ads (30д)' : 'Покази та трафік (CRM)'}
           </div>
           <div className="mt-2 font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-white">
-            {analytics?.meta.adImpressions30d !== null &&
-            analytics?.meta.adImpressions30d !== undefined
-              ? analytics.meta.adImpressions30d.toLocaleString('uk-UA')
-              : metrics.totalImpressions.toLocaleString('uk-UA')}
+            {metrics.displayedImpressions.toLocaleString('uk-UA')}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Кліків: {analytics?.meta.adClicks30d ?? metrics.totalClicks} · CTR {metrics.ctr}%
+            Кліків: {metrics.displayedClicks} · CTR {metrics.displayedCtr}%
           </div>
         </div>
 
@@ -730,6 +797,120 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           </div>
           <div className="mt-1 text-xs text-emerald-600 dark:text-emerald-400">
             Конверсій: {metrics.totalConversions} · Кампаній: {campaigns.length}
+          </div>
+        </div>
+      </div>
+
+      {/* Marketing Hub Channel & Key Readiness Check */}
+      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-bold text-slate-900 dark:text-white">
+            Готовність інтеграцій Marketing Hub (що реально підключено зараз)
+          </div>
+          {!integrations?.telegram.connected && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('ads')}
+              className="px-3 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-semibold text-amber-700 dark:text-amber-300 cursor-pointer"
+            >
+              Налаштувати Telegram-бота →
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">Telegram Bot</div>
+            <div
+              className={`mt-0.5 text-[11px] font-medium ${
+                integrations?.telegram.connected
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {integrations?.telegram.connected
+                ? `Токен є (${integrations.telegram.maskedToken})`
+                : 'Токен не задано'}
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">Telegram Ads Група</div>
+            <div
+              className={`mt-0.5 text-[11px] font-medium ${
+                integrations?.telegram.adsChatVerified
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {integrations?.telegram.adsChatVerified
+                ? `Підтверджено (${integrations.telegram.adsChatId})`
+                : integrations?.telegram.adsChatId
+                  ? `Не підтверджено (${integrations.telegram.adsChatId})`
+                  : 'Chat ID не вказано'}
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">Meta / Instagram</div>
+            <div
+              className={`mt-0.5 text-[11px] font-medium ${
+                integrations?.instagram.connected
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {integrations?.instagram.connected
+                ? integrations.instagram.accountLabel || 'Токен підключено'
+                : integrations?.instagram.oauthConfigured
+                  ? 'OAuth готовий · токен не підкл.'
+                  : 'Потрібен Token або Meta OAuth'}
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">TikTok API</div>
+            <div
+              className={`mt-0.5 text-[11px] font-medium ${
+                integrations?.tiktok.connected
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {integrations?.tiktok.connected
+                ? integrations.tiktok.accountLabel || 'Токен підключено'
+                : integrations?.tiktok.oauthConfigured
+                  ? 'OAuth готовий · токен не підкл.'
+                  : 'Потрібен Token або TikTok OAuth'}
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">ImgBB CDN & Gemini AI</div>
+            <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+              ImgBB:{' '}
+              <span
+                className={
+                  billboard?.imgbbConfigured
+                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                    : 'text-amber-600 dark:text-amber-400 font-medium'
+                }
+              >
+                {billboard?.imgbbConfigured
+                  ? 'OK'
+                  : `кеш ${billboard?.cachedBannersCount ?? 0}/${billboard?.totalBannersCount ?? 4}`}
+              </span>
+              {' · '}AI:{' '}
+              <span
+                className={
+                  integrations?.gemini.connected || billboard?.geminiConfigured
+                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                    : 'text-amber-600 dark:text-amber-400 font-medium'
+                }
+              >
+                {integrations?.gemini.connected || billboard?.geminiConfigured ? 'OK' : 'немає ключа'}
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -899,6 +1080,21 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                     {billboardBusy === 'tg-ads-test' ? 'Тест...' : 'Тест рекламної групи'}
                   </button>
                 </div>
+                {(!integrations?.telegram.connected || integrations?.telegram.adsLastError) && (
+                  <div className="text-[11px] text-amber-600 dark:text-amber-400 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {integrations?.telegram.adsLastError ||
+                        'Спочатку вкажіть робочий TELEGRAM_BOT_TOKEN (від @BotFather), інакше тест групи поверне 401.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab('ads')}
+                      className="underline font-semibold cursor-pointer"
+                    >
+                      Відкрити налаштування Telegram-бота
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
@@ -1125,6 +1321,11 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                   ? 'Перепідключити через Meta OAuth'
                   : 'Підключити через Meta OAuth'}
             </button>
+            {integrations && !integrations.instagram.oauthConfigured && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                Meta OAuth потребує <code className="font-mono">META_APP_ID</code> і <code className="font-mono">META_APP_SECRET</code> у Secrets. Без них використовуйте поле Access Token нижче.
+              </p>
+            )}
 
             <div className="flex gap-2">
               <input
@@ -1314,6 +1515,11 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                   ? 'Перепідключити через TikTok OAuth'
                   : 'Підключити через TikTok OAuth'}
             </button>
+            {integrations && !integrations.tiktok.oauthConfigured && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                TikTok OAuth потребує <code className="font-mono">TIKTOK_CLIENT_KEY</code> і <code className="font-mono">TIKTOK_CLIENT_SECRET</code> у Secrets. Без них використовуйте поле Access Token нижче.
+              </p>
+            )}
 
             <div className="flex gap-2">
               <input
@@ -1639,19 +1845,15 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                       const fullUrl = `${window.location.origin}${creative.imagePath}`;
                       setPostForm((prev) => ({
                         ...prev,
-                        platform: creative.platform,
+                        platform: prev.platform === 'Telegram' ? 'Telegram' : creative.platform,
                         title: creative.title,
                         caption: creative.caption,
                         hashtags: creative.hashtags,
-                        mediaUrl: isPrivateOrigin
-                          ? prev.mediaUrl && !/ais-dev-|ais-pre-|localhost|127\.0\.0\.1/i.test(prev.mediaUrl)
-                            ? prev.mediaUrl
-                            : ''
-                          : fullUrl,
+                        mediaUrl: isPrivateOrigin ? creative.imagePath : fullUrl,
                       }));
                       setNotice(
                         isPrivateOrigin
-                          ? `Текст «${creative.title}» підставлено. Для API-публікації натисніть «Завантажити JPG», залийте файл на ImgBB/Cloudinary й вставте прямий .jpg лінк у поле Медіа URL.`
+                          ? `Креатив «${creative.title}» підставлено разом із локальним банером (сервер автоматично використає ImgBB CDN для Instagram або надішле файл напряму в Telegram).`
                           : `Креатив «${creative.title}» підставлено у форму публікації нижче.`
                       );
                     }}
@@ -1768,7 +1970,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-cyan-500" />
-              Автоматизація постів у Instagram & TikTok
+              Автоматизація постів у Instagram, TikTok & Telegram
             </h2>
             <span className="text-xs text-slate-500 dark:text-slate-400">
               Черга Firestore + API-публікація
@@ -1783,12 +1985,16 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
               <select
                 value={postForm.platform}
                 onChange={(e) =>
-                  setPostForm({ ...postForm, platform: e.target.value as 'Instagram' | 'TikTok' })
+                  setPostForm({
+                    ...postForm,
+                    platform: e.target.value as 'Instagram' | 'TikTok' | 'Telegram',
+                  })
                 }
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-sm text-slate-900 dark:text-white"
               >
                 <option value="Instagram">Instagram (Meta)</option>
-                <option value="TikTok">TikTok</option>
+                <option value="Telegram">Telegram (рекламна група)</option>
+                <option value="TikTok">TikTok (відео .mp4)</option>
               </select>
             </div>
             <div>
@@ -1866,17 +2072,37 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-              Публічний HTTPS URL медіа (для миттєвої API-публікації: фото/Reels для IG або .mp4 для TikTok)
+              {postForm.platform === 'Telegram'
+                ? 'HTTPS URL фото або локальний банер (опційно — порожньо = текстовий пост)'
+                : postForm.platform === 'TikTok'
+                  ? 'Публічний HTTPS URL відео (.mp4 / .mov) для TikTok API *'
+                  : 'Публічний HTTPS URL медіа або локальний банер (JPEG / Reels)'}
             </label>
             <input
-              type="url"
+              type="text"
               value={postForm.mediaUrl}
               onChange={(e) => setPostForm({ ...postForm, mediaUrl: e.target.value })}
-              placeholder="https://i.ibb.co/.../nexora-banner.jpg"
+              placeholder={
+                postForm.platform === 'TikTok'
+                  ? 'https://your-cdn.com/nexora-promo.mp4'
+                  : 'https://i.ibb.co/.../nexora-banner.jpg'
+              }
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-xs font-mono text-slate-900 dark:text-white"
             />
             <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              Для Instagram фото має бути саме у форматі <strong>JPEG (.jpg)</strong> за прямим публічним посиланням без авторизації (наприклад, <em>Direct link</em> із ImgBB або Cloudinary, а не <code>ais-dev-...</code> чи HTML-сторінка).
+              {postForm.platform === 'Telegram' ? (
+                <>
+                  Публікація йде виключно у підтверджену рекламну групу ({integrations?.telegram.adsChatId || 'Chat ID не вказано'}). Для тексту можна залишити поле порожнім.
+                </>
+              ) : postForm.platform === 'TikTok' ? (
+                <>
+                  TikTok Content Posting API приймає лише прямий HTTPS-лінк на відео <strong>.mp4 / .mov</strong> (статичні .jpg-банери через TikTok API не публікуються).
+                </>
+              ) : (
+                <>
+                  Для Instagram фото має бути саме у форматі <strong>JPEG (.jpg)</strong> за прямим публічним посиланням без авторизації (наприклад, <em>Direct link</em> із ImgBB або Cloudinary, а не <code>ais-dev-...</code> чи HTML-сторінка).
+                </>
+              )}
             </p>
           </div>
 
@@ -1907,8 +2133,8 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           <h2 className="text-base font-bold text-slate-900 dark:text-white">
             Черга постів для автоматизації ({filteredPosts.length})
           </h2>
-          <div className="flex gap-1.5">
-            {(['Усі', 'Instagram', 'TikTok'] as const).map((tab) => (
+          <div className="flex flex-wrap gap-1.5">
+            {(['Усі', 'Instagram', 'TikTok', 'Telegram'] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -1933,7 +2159,9 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {filteredPosts.map((item) => {
               const supportsApiPublish =
-                item.platform === 'Instagram' || item.platform === 'TikTok';
+                item.platform === 'Instagram' ||
+                item.platform === 'TikTok' ||
+                item.platform === 'Telegram';
               return (
                 <div
                   key={item.id}
@@ -1963,7 +2191,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                     {supportsApiPublish && item.status !== 'Опубліковано' && (
                       <>
                         <input
-                          type="url"
+                          type="text"
                           value={publishUrlByItem[item.id] || ''}
                           onChange={(e) =>
                             setPublishUrlByItem((prev) => ({
@@ -1971,7 +2199,13 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
                               [item.id]: e.target.value,
                             }))
                           }
-                          placeholder="HTTPS URL медіа для API..."
+                          placeholder={
+                            item.platform === 'Telegram'
+                              ? 'URL фото (опційно)...'
+                              : item.platform === 'TikTok'
+                                ? 'HTTPS URL .mp4 відео...'
+                                : 'HTTPS URL медіа для API...'
+                          }
                           className="w-44 px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-[11px] font-mono text-slate-900 dark:text-white"
                         />
                         <button

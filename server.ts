@@ -52,6 +52,8 @@ import {
   saveTelegramAdsChatId,
   saveTikTokToken,
   sendTelegramMessage,
+  sendTelegramPhotoBuffer,
+  sendTelegramPhotoFile,
   testTelegramAdsGroup,
   uploadBase64BannerToImgbb,
   verifyMetaToken,
@@ -488,9 +490,12 @@ export async function createNexoraApp(
   app.post('/api/ai/send-outreach', async (req, res) => {
     const companyName = sanitizeText(req.body?.companyName, 160) || 'Клієнт CRM';
     const contactInfo = sanitizeText(req.body?.contactInfo, 180);
-    const message = sanitizeText(req.body?.message, 2500);
+    const message = sanitizeText(req.body?.message, 3500);
     const confirmed = req.body?.confirmed === true;
     const channel = sanitizeText(req.body?.channel, 40) || 'Telegram';
+    const bannerImagePath = sanitizeText(req.body?.bannerImagePath, 220);
+    const bannerDataUrl =
+      typeof req.body?.bannerDataUrl === 'string' ? req.body.bannerDataUrl.trim() : '';
 
     if (!confirmed) {
       res.status(400).json({ error: 'Відправлення повідомлення потребує підтвердження користувача.' });
@@ -501,12 +506,28 @@ export async function createNexoraApp(
       return;
     }
 
+    async function sendOptionalBanner(targetChatId?: string): Promise<boolean> {
+      if (bannerDataUrl.startsWith('data:image/')) {
+        const bufRes = await sendTelegramPhotoBuffer(bannerDataUrl, '', targetChatId);
+        if (bufRes.sent) return true;
+      }
+      if (bannerImagePath) {
+        const fileRes = await sendTelegramPhotoFile(bannerImagePath, '', targetChatId);
+        if (fileRes.sent) return true;
+      }
+      return false;
+    }
+
     let deliveryNote = 'Збережено в CRM. Скористайтесь кнопкою «Відкрити чат» нижче, щоб надіслати клієнту в 1 клік.';
     if (channel === 'Telegram' && /^-?\d+$/.test(contactInfo.trim())) {
-      const tg = await sendTelegramMessage(message, contactInfo.trim());
+      const targetId = contactInfo.trim();
+      const bannerSent = await sendOptionalBanner(targetId);
+      const tg = await sendTelegramMessage(message, targetId);
       if (tg.sent) {
-        deliveryNote = 'Доставлено клієнту напряму через Telegram Bot API.';
-        res.json({ ok: true, deliveryNote, directSent: true });
+        deliveryNote = bannerSent
+          ? 'Міні-банер і пропозицію доставлено клієнту напряму через Telegram Bot API.'
+          : 'Доставлено клієнту напряму через Telegram Bot API.';
+        res.json({ ok: true, deliveryNote, directSent: true, bannerSent });
         return;
       }
     }
@@ -517,13 +538,20 @@ export async function createNexoraApp(
       '——————————————',
       message,
     ].join('\n');
+    const adminBannerSent = await sendOptionalBanner();
     const adminTg = await sendTelegramMessage(adminForwardText);
     if (adminTg.sent) {
-      deliveryNote =
-        'Telegram/Instagram API не дозволяють боту писати першим незнайомцям за @username або номером. Готову пропозицію надіслано вам у Telegram для пересилки клієнту та зафіксовано в CRM (також можна відкрити чат кнопкою нижче).';
+      deliveryNote = adminBannerSent
+        ? 'Telegram/Instagram API не дозволяють боту писати першим незнайомцям за @username або номером. Міні-банер та готову пропозицію надіслано вам у Telegram для пересилки клієнту та зафіксовано в CRM.'
+        : 'Telegram/Instagram API не дозволяють боту писати першим незнайомцям за @username або номером. Готову пропозицію надіслано вам у Telegram для пересилки клієнту та зафіксовано в CRM (також можна відкрити чат кнопкою нижче).';
     }
 
-    res.json({ ok: true, deliveryNote, sentToAdminTelegram: adminTg.sent });
+    res.json({
+      ok: true,
+      deliveryNote,
+      sentToAdminTelegram: adminTg.sent,
+      bannerSent: adminBannerSent,
+    });
   });
 
   // BotCraft Token Verification
@@ -877,9 +905,15 @@ export async function createNexoraApp(
   app.post('/api/integrations/marketing/publish', async (req, res) => {
     const rawPlatform = sanitizeText(req.body?.platform, 40);
     const platform =
-      rawPlatform === 'TikTok' ? 'TikTok' : rawPlatform === 'Instagram' ? 'Instagram' : null;
+      rawPlatform === 'TikTok'
+        ? 'TikTok'
+        : rawPlatform === 'Instagram'
+          ? 'Instagram'
+          : rawPlatform === 'Telegram'
+            ? 'Telegram'
+            : null;
     if (!platform) {
-      res.status(400).json({ error: 'Оберіть платформу Instagram або TikTok.' });
+      res.status(400).json({ error: 'Оберіть платформу Instagram, TikTok або Telegram.' });
       return;
     }
     const caption = sanitizeText(req.body?.caption, 2500);
