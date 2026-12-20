@@ -1844,14 +1844,70 @@ export async function fetchSocialMarketingAnalytics(): Promise<SocialMarketingAn
   return { meta: metaResult, tiktok: tiktokResult };
 }
 
+export async function sendBannerToTelegramTarget(input: {
+  target: 'admin' | 'ads_group';
+  imageDataUrl: string;
+  caption: string;
+}): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const tgCfg = resolveTelegramConfig();
+  if (!tgCfg.token) {
+    return {
+      ok: false,
+      error: 'Telegram-бота не підключено. Налаштуйте TELEGRAM_BOT_TOKEN у розділі «Реклама та інтеграції».',
+    };
+  }
+
+  if (input.target === 'ads_group') {
+    if (!tgCfg.adsChatId) {
+      return {
+        ok: false,
+        error: 'Не вказано Chat ID рекламної групи Telegram. Налаштуйте його у Marketing Hub.',
+      };
+    }
+    if (!tgCfg.adsChatVerified) {
+      return {
+        ok: false,
+        error:
+          tgCfg.adsLastError ||
+          'Рекламну групу Telegram не підтверджено. Виконайте «Тест рекламної групи» у Marketing Hub.',
+      };
+    }
+    const res = await sendTelegramPhotoBuffer(input.imageDataUrl, input.caption, tgCfg.adsChatId);
+    if (!res.sent) {
+      return { ok: false, error: res.reason || 'Не вдалося надіслати банер у рекламну групу Telegram.' };
+    }
+    return {
+      ok: true,
+      message: `Банер із текстом успішно опубліковано в рекламну групу Telegram (${tgCfg.adsChatId}).`,
+    };
+  }
+
+  if (!tgCfg.chatId) {
+    return {
+      ok: false,
+      error: 'Не вказано ваш особистий TELEGRAM_ADMIN_CHAT_ID у налаштуваннях Telegram.',
+    };
+  }
+  const res = await sendTelegramPhotoBuffer(input.imageDataUrl, input.caption, tgCfg.chatId);
+  if (!res.sent) {
+    return { ok: false, error: res.reason || 'Не вдалося надіслати банер у ваш Telegram.' };
+  }
+  return {
+    ok: true,
+    message: 'Готовий банер і підпис надіслано вам у Telegram — можете одразу пересилати клієнтам або в канали.',
+  };
+}
+
 export async function publishSocialPost(input: {
   platform: 'Instagram' | 'TikTok' | 'Telegram';
   caption: string;
   mediaUrl?: string;
+  imageDataUrl?: string;
   privacyLevel?: 'SELF_ONLY' | 'PUBLIC_TO_EVERYONE';
 }): Promise<{ ok: boolean; remoteId?: string; message?: string; error?: string }> {
   const caption = input.caption.trim();
   let mediaUrl = (input.mediaUrl || '').trim();
+  const imageDataUrl = (input.imageDataUrl || '').trim();
 
   if (!caption) {
     return { ok: false, error: 'Текст публікації не може бути порожнім.' };
@@ -1885,6 +1941,20 @@ export async function publishSocialPost(input: {
       return {
         ok: false,
         error: `ID ${tgCfg.adsChatId} належить самому боту. Вкажіть ID рекламної групи або каналу.`,
+      };
+    }
+
+    if (imageDataUrl.startsWith('data:image/')) {
+      const bufRes = await sendTelegramPhotoBuffer(imageDataUrl, caption, tgCfg.adsChatId);
+      if (!bufRes.sent) {
+        return {
+          ok: false,
+          error: bufRes.reason || 'Не вдалося надіслати банер у рекламну групу Telegram.',
+        };
+      }
+      return {
+        ok: true,
+        message: `Банер із підписом успішно опубліковано в рекламній групі Telegram (${tgCfg.adsChatId}).`,
       };
     }
 

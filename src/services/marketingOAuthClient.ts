@@ -18,6 +18,7 @@ export interface PublishSocialPostPayload {
   platform: 'Instagram' | 'TikTok' | 'Telegram';
   caption: string;
   mediaUrl: string;
+  imageDataUrl?: string;
   privacyLevel?: 'SELF_ONLY' | 'PUBLIC_TO_EVERYONE';
 }
 
@@ -289,6 +290,21 @@ export class MarketingOAuthClientService {
       method: 'POST',
       token,
       body: { imageDataUrl, fileName },
+    });
+  }
+
+  public async sendBannerToTelegram(
+    payload: {
+      target: 'admin' | 'ads_group';
+      imageDataUrl: string;
+      caption: string;
+    },
+    token: string
+  ): Promise<{ ok: boolean; message?: string }> {
+    return apiRequest<{ ok: boolean; message?: string }>('/api/integrations/telegram/send-banner', {
+      method: 'POST',
+      token,
+      body: payload,
     });
   }
 }

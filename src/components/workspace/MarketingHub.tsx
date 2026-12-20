@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { ApiRequestError, formatDateTime, formatShortDate, formatUah } from '../../lib/api';
 import { marketingOAuthClient } from '../../services/marketingOAuthClient';
-import { BannerGenerator } from './BannerGenerator';
+import { BannerGenerator, type BannerExportPayload } from './BannerGenerator';
 import {
   createContentItem,
   deleteContentItem,
@@ -45,9 +45,16 @@ import type {
   SocialMarketingAnalytics,
 } from '../../types';
 
+export interface PendingMarketingBanner extends BannerExportPayload {
+  mediaUrl?: string;
+  seedKey: number;
+}
+
 interface MarketingHubProps {
   token: string;
   onNavigateTab: (tabId: string) => void;
+  pendingBanner?: PendingMarketingBanner | null;
+  onClearPendingBanner?: () => void;
 }
 
 const NEXORA_AD_CREATIVES = [
@@ -117,7 +124,12 @@ function loadStoredMediaUrls(): Record<string, string> {
   }
 }
 
-export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
+export function MarketingHub({
+  token,
+  onNavigateTab,
+  pendingBanner,
+  onClearPendingBanner,
+}: MarketingHubProps) {
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
   const [analytics, setAnalytics] = useState<SocialMarketingAnalytics | null>(null);
   const [campaigns, setCampaigns] = useState<AdCampaign[]>([]);
@@ -146,6 +158,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
     privacyLevel: 'SELF_ONLY' as 'SELF_ONLY' | 'PUBLIC_TO_EVERYONE',
     scheduledDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
   });
+  const [attachedBannerDataUrl, setAttachedBannerDataUrl] = useState<string>('');
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [publishUrlByItem, setPublishUrlByItem] = useState<Record<string, string>>(() =>
     loadStoredMediaUrls()
@@ -158,6 +171,25 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       // Ignore storage quota errors
     }
   }, [publishUrlByItem]);
+
+  useEffect(() => {
+    if (!pendingBanner) return;
+    setPostForm((prev) => ({
+      ...prev,
+      platform: pendingBanner.mediaUrl ? pendingBanner.platform : 'Telegram',
+      title: pendingBanner.title,
+      caption: pendingBanner.caption,
+      hashtags: pendingBanner.hashtags,
+      mediaUrl: pendingBanner.mediaUrl || prev.mediaUrl,
+    }));
+    setAttachedBannerDataUrl(pendingBanner.imageDataUrl || '');
+    setNotice(
+      pendingBanner.mediaUrl
+        ? `Банер «${pendingBanner.title}» із AI Content Studio завантажено в CDN (${pendingBanner.mediaUrl}) і підставлено у форму публікації нижче.`
+        : `Банер «${pendingBanner.title}» із AI Content Studio прикріплено до форми публікації нижче (готовий для миттєвої публікації в Telegram).`
+    );
+    onClearPendingBanner?.();
+  }, [pendingBanner?.seedKey]);
 
   const [billboard, setBillboard] = useState<BillboardAutopilotStatus | null>(null);
   const [tgAdsChatInput, setTgAdsChatInput] = useState('');
@@ -520,6 +552,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           platform: postForm.platform,
           caption: fullCaption,
           mediaUrl: postForm.mediaUrl.trim(),
+          imageDataUrl: attachedBannerDataUrl || undefined,
           privacyLevel: postForm.privacyLevel,
         },
         token
@@ -541,6 +574,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       });
       await updateContentItem(createdId, { status: 'Опубліковано' });
       setPostForm((prev) => ({ ...prev, title: '', caption: '', mediaUrl: '' }));
+      setAttachedBannerDataUrl('');
       setNotice(res.message || `Пост опубліковано в ${postForm.platform} та зафіксовано в плані.`);
       await loadAll(true);
     } catch (err) {
@@ -1768,6 +1802,13 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
       <BannerGenerator
         token={token}
         imgbbConfigured={Boolean(billboard?.imgbbConfigured)}
+        telegramReady={Boolean(integrations?.telegram?.connected)}
+        telegramAdsVerified={Boolean(integrations?.telegram?.adsChatVerified)}
+        useInPostLabel={
+          billboard?.imgbbConfigured
+            ? 'Завантажити в CDN та підставити у форму'
+            : 'Прикріпити банер у форму публікації нижче'
+        }
         onUseInPost={async (payload) => {
           setError(null);
           let publicUrl = '';
@@ -1779,9 +1820,10 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
             );
             publicUrl = uploaded.url;
           }
+          setAttachedBannerDataUrl(payload.imageDataUrl);
           setPostForm((prev) => ({
             ...prev,
-            platform: payload.platform,
+            platform: publicUrl ? payload.platform : 'Telegram',
             title: payload.title,
             caption: payload.caption,
             hashtags: payload.hashtags,
@@ -1790,7 +1832,7 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
           setNotice(
             publicUrl
               ? `Банер «${payload.title}» завантажено на ImgBB CDN (${publicUrl}) та підставлено у форму публікації нижче.`
-              : `Текст банера «${payload.title}» підставлено у форму публікації нижче. Натисніть «Завантажити JPG» вище або підключіть ImgBB API Key для авто-URL.`
+              : `Банер «${payload.title}» прикріплено у форму публікації нижче (можна одразу опублікувати в Telegram або скачати JPG).`
           );
         }}
       />
@@ -2069,6 +2111,34 @@ export function MarketingHub({ token, onNavigateTab }: MarketingHubProps) {
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] text-sm text-slate-900 dark:text-white"
             />
           </div>
+
+          {attachedBannerDataUrl && (
+            <div className="p-3 rounded-lg border border-cyan-500/40 bg-slate-50 dark:bg-[#060A14] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <img
+                  src={attachedBannerDataUrl}
+                  alt="Прикріплений банер"
+                  className="w-12 h-12 rounded object-cover border border-slate-300 dark:border-slate-700 shrink-0"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                    Банер зі студії прикріплено до посту
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Для Telegram надішлеться напряму; для Instagram потрібен ImgBB CDN URL вище
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttachedBannerDataUrl('')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-red-500 hover:text-red-500 text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Прибрати
+              </button>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">

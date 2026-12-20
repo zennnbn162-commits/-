@@ -149,6 +149,8 @@ export async function createNexoraApp(options: CreateNexoraAppOptions = {}) {
     }
     if (
       req.path === '/api/integrations/imgbb/upload-base64' ||
+      req.path === '/api/integrations/telegram/send-banner' ||
+      req.path === '/api/integrations/marketing/publish' ||
       req.path === '/api/ai/send-outreach'
     ) {
       largeMediaJsonParser(req, res, next);

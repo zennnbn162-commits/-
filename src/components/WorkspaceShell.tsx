@@ -19,13 +19,14 @@ import {
 } from 'lucide-react';
 import { AdsMarketingView } from './workspace/AdsMarketingView';
 import { AutomationView } from './workspace/AutomationView';
+import type { BannerExportPayload } from './workspace/BannerGenerator';
 import { BotCraftView } from './workspace/BotCraftView';
 import { ContentStudioView } from './workspace/ContentStudioView';
 import { CrmView } from './workspace/CrmView';
 import { DashboardView } from './workspace/DashboardView';
 import { EcosystemModulesView } from './workspace/EcosystemModulesView';
 import { LeadFinderView } from './workspace/LeadFinderView';
-import { MarketingHub } from './workspace/MarketingHub';
+import { MarketingHub, type PendingMarketingBanner } from './workspace/MarketingHub';
 import { SalesAgentView } from './workspace/SalesAgentView';
 import { ServicesCatalogView } from './workspace/ServicesCatalogView';
 
@@ -62,6 +63,7 @@ export function WorkspaceShell({
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [agentLeadId, setAgentLeadId] = useState<string | null>(null);
+  const [pendingBanner, setPendingBanner] = useState<PendingMarketingBanner | null>(null);
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
 
@@ -73,6 +75,17 @@ export function WorkspaceShell({
   function handleOpenAiAgentForLead(leadId: string) {
     setAgentLeadId(leadId);
     setActiveTab('sales-agent');
+  }
+
+  function handleSendBannerToMarketingHub(
+    payload: BannerExportPayload & { mediaUrl?: string }
+  ) {
+    setPendingBanner({
+      ...payload,
+      seedKey: Date.now(),
+    });
+    setActiveTab('marketing-hub');
+    setMobileMenuOpen(false);
   }
 
   const sidebarContent = (
@@ -219,9 +232,19 @@ export function WorkspaceShell({
           {activeTab === 'services' && <ServicesCatalogView token={token} />}
           {activeTab === 'botcraft' && <BotCraftView token={token} />}
           {activeTab === 'marketing-hub' && (
-            <MarketingHub token={token} onNavigateTab={handleSelectTab} />
+            <MarketingHub
+              token={token}
+              onNavigateTab={handleSelectTab}
+              pendingBanner={pendingBanner}
+              onClearPendingBanner={() => setPendingBanner(null)}
+            />
           )}
-          {activeTab === 'content' && <ContentStudioView token={token} />}
+          {activeTab === 'content' && (
+            <ContentStudioView
+              token={token}
+              onSendBannerToMarketingHub={handleSendBannerToMarketingHub}
+            />
+          )}
           {activeTab === 'ads' && <AdsMarketingView token={token} />}
           {activeTab === 'automation' && <AutomationView token={token} />}
           {activeTab === 'mobile-iot' && (

@@ -1,7 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Calendar, Image as ImageIcon, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { apiRequest, formatShortDate } from '../../lib/api';
-import { BannerGenerator, type BannerExternalSeed } from './BannerGenerator';
+import { marketingOAuthClient } from '../../services/marketingOAuthClient';
+import {
+  BannerGenerator,
+  type BannerExportPayload,
+  type BannerExternalSeed,
+} from './BannerGenerator';
 import {
   createContentItem,
   deleteContentItem,
@@ -13,6 +18,7 @@ import type { ContentItem } from '../../types';
 
 interface ContentStudioViewProps {
   token: string;
+  onSendBannerToMarketingHub?: (payload: BannerExportPayload & { mediaUrl?: string }) => void;
 }
 
 interface GeneratedPack {
@@ -24,8 +30,11 @@ interface GeneratedPack {
   hashtags: string;
 }
 
-export function ContentStudioView({ token }: ContentStudioViewProps) {
+export function ContentStudioView({ token, onSendBannerToMarketingHub }: ContentStudioViewProps) {
   const [items, setItems] = useState<ContentItem[]>([]);
+  const [imgbbConfigured, setImgbbConfigured] = useState(false);
+  const [telegramReady, setTelegramReady] = useState(false);
+  const [telegramAdsVerified, setTelegramAdsVerified] = useState(false);
   const [topic, setTopic] = useState('');
   const [offer, setOffer] = useState('Telegram-магазин BotCraft + CRM-автоматизація');
   const [targetAudience, setTargetAudience] = useState('Власники магазинів одягу та інтернет-магазинів');
@@ -61,6 +70,16 @@ export function ContentStudioView({ token }: ContentStudioViewProps) {
 
   useEffect(() => {
     loadContent();
+    Promise.all([
+      marketingOAuthClient.getBillboardStatus(token).catch(() => null),
+      marketingOAuthClient.getIntegrationsStatus(token).catch(() => null),
+    ]).then(([bb, ints]) => {
+      if (bb) setImgbbConfigured(Boolean(bb.imgbbConfigured));
+      if (ints?.telegram) {
+        setTelegramReady(Boolean(ints.telegram.connected));
+        setTelegramAdsVerified(Boolean(ints.telegram.adsChatVerified));
+      }
+    });
   }, [token]);
 
   async function handleGenerate(e: FormEvent) {
@@ -401,7 +420,52 @@ export function ContentStudioView({ token }: ContentStudioViewProps) {
         </div>
       )}
 
-      <BannerGenerator token={token} externalSeed={bannerSeed} />
+      <BannerGenerator
+        token={token}
+        imgbbConfigured={imgbbConfigured}
+        telegramReady={telegramReady}
+        telegramAdsVerified={telegramAdsVerified}
+        externalSeed={bannerSeed}
+        useInPostLabel={
+          imgbbConfigured
+            ? 'Завантажити в CDN і в Marketing Hub'
+            : 'Передати в Marketing Hub'
+        }
+        onUseInPost={
+          onSendBannerToMarketingHub
+            ? async (payload) => {
+                setError(null);
+                let mediaUrl = '';
+                if (imgbbConfigured) {
+                  const uploaded = await marketingOAuthClient.uploadBannerBase64ToImgbb(
+                    payload.imageDataUrl,
+                    payload.fileName,
+                    token
+                  );
+                  mediaUrl = uploaded.url;
+                }
+                onSendBannerToMarketingHub({
+                  ...payload,
+                  mediaUrl: mediaUrl || undefined,
+                });
+              }
+            : undefined
+        }
+        onSaveToCalendar={async (payload) => {
+          setError(null);
+          await createContentItem({
+            title: payload.title,
+            topic: topic.trim() || payload.title,
+            platform: payload.platform,
+            content_type: 'Банер + Пост',
+            body: payload.caption,
+            hashtags: payload.hashtags,
+            scheduled_date: scheduledDate,
+          });
+          setSavedNotice(`Банер і пост «${payload.title}» додано в контент-план на ${scheduledDate}.`);
+          await loadContent();
+        }}
+      />
 
       {/* Content Calendar & Scheduler Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] overflow-hidden">

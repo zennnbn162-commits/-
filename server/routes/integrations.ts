@@ -20,6 +20,7 @@ import {
   saveMetaToken,
   saveTelegramAdsChatId,
   saveTikTokToken,
+  sendBannerToTelegramTarget,
   sendTelegramMessage,
   testTelegramAdsGroup,
   uploadBase64BannerToImgbb,
@@ -138,6 +139,27 @@ export function createIntegrationsRouter(): Router {
       return;
     }
     const result = await sendTelegramMessage(text);
+    res.json(result);
+  });
+
+  router.post('/api/integrations/telegram/send-banner', async (req: Request, res: Response) => {
+    const target = req.body?.target === 'ads_group' ? 'ads_group' : 'admin';
+    const imageDataUrl =
+      typeof req.body?.imageDataUrl === 'string' ? req.body.imageDataUrl.trim() : '';
+    const caption = sanitizeText(req.body?.caption, 1024);
+
+    if (!imageDataUrl.startsWith('data:image/')) {
+      res.status(400).json({ error: 'Не передано згенероване зображення банера.' });
+      return;
+    }
+    const result = await sendBannerToTelegramTarget({ target, imageDataUrl, caption });
+    if (!result.ok) {
+      res.status(400).json({
+        error: result.error || 'Не вдалося надіслати банер у Telegram.',
+        externalProvider: 'telegram',
+      });
+      return;
+    }
     res.json(result);
   });
 
@@ -316,6 +338,8 @@ export function createIntegrationsRouter(): Router {
     }
     const caption = sanitizeText(req.body?.caption, 2500);
     const mediaUrl = sanitizeText(req.body?.mediaUrl, 1000);
+    const imageDataUrl =
+      typeof req.body?.imageDataUrl === 'string' ? req.body.imageDataUrl.trim() : '';
     const rawPrivacy = sanitizeText(req.body?.privacyLevel, 40);
     const privacyLevel = rawPrivacy === 'PUBLIC_TO_EVERYONE' ? 'PUBLIC_TO_EVERYONE' : 'SELF_ONLY';
 
@@ -323,6 +347,7 @@ export function createIntegrationsRouter(): Router {
       platform,
       caption,
       mediaUrl,
+      imageDataUrl,
       privacyLevel,
     });
     if (!result.ok) {
