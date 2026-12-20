@@ -4,6 +4,8 @@ import {
   generateContentPack,
   runAiSalesAgent,
   runNexoraAssistant,
+  runProjectAgent,
+  type ProjectAgentId,
 } from '../ai.ts';
 import { formatGeminiError, runCombinedProspectSearch } from '../botLeadHunter.ts';
 import {
@@ -147,9 +149,15 @@ export function createAiRouter(): Router {
       return false;
     }
 
-    let deliveryNote = 'Збережено в CRM. Скористайтесь кнопкою «Відкрити чат» нижче, щоб надіслати клієнту в 1 клік.';
-    if (channel === 'Telegram' && /^-?\d+$/.test(contactInfo.trim())) {
-      const targetId = contactInfo.trim();
+    let deliveryNote =
+      'Автоматично напряму клієнту не надіслано: API Telegram/Instagram забороняють ботам писати першим незнайомцям. Текст зафіксовано в CRM — надішліть його кнопками Telegram / WhatsApp / Viber / SMS / Email нижче.';
+    const directChatIdMatch =
+      channel === 'Telegram'
+        ? contactInfo.trim().match(/^(?:tg:|chat_id:)?\s*(-?\d{5,16})$/i)
+        : null;
+    let directError = '';
+    if (directChatIdMatch) {
+      const targetId = directChatIdMatch[1];
       const bannerSent = await sendOptionalBanner(targetId);
       const tg = await sendTelegramMessage(message, targetId);
       if (tg.sent) {
@@ -159,6 +167,7 @@ export function createAiRouter(): Router {
         res.json({ ok: true, deliveryNote, directSent: true, bannerSent });
         return;
       }
+      directError = tg.reason || 'Telegram Bot API відхилив відправлення клієнту.';
     }
 
     const adminForwardText = [
@@ -170,16 +179,22 @@ export function createAiRouter(): Router {
     const adminBannerSent = await sendOptionalBanner();
     const adminTg = await sendTelegramMessage(adminForwardText);
     if (adminTg.sent) {
+      const prefix = directError ? `Пряма доставка не вдалася (${directError}). ` : '';
       deliveryNote = adminBannerSent
-        ? 'Telegram/Instagram API не дозволяють боту писати першим незнайомцям за @username або номером. Міні-банер та готову пропозицію надіслано вам у Telegram для пересилки клієнту та зафіксовано в CRM.'
-        : 'Telegram/Instagram API не дозволяють боту писати першим незнайомцям за @username або номером. Готову пропозицію надіслано вам у Telegram для пересилки клієнту та зафіксовано в CRM (також можна відкрити чат кнопкою нижче).';
+        ? `${prefix}Telegram/Instagram не дозволяють боту писати першим за @username або номером. Міні-банер і готову пропозицію надіслано ВАМ у Telegram для пересилки клієнту та зафіксовано в CRM.`
+        : `${prefix}Telegram/Instagram не дозволяють боту писати першим за @username або номером. Готову пропозицію надіслано ВАМ у Telegram для пересилки клієнту та зафіксовано в CRM (скористайтесь кнопками відкриття чату нижче).`;
+    } else if (adminTg.reason || directError) {
+      const reason = directError || adminTg.reason;
+      deliveryNote = `Збережено в CRM, але Telegram-бот не зміг доставити повідомлення (${reason}). Скористайтесь кнопками Telegram / WhatsApp / Viber / SMS / Email нижче для відправлення клієнту напряму.`;
     }
 
     res.json({
       ok: true,
       deliveryNote,
+      directSent: false,
       sentToAdminTelegram: adminTg.sent,
       bannerSent: adminBannerSent,
+      ...(adminTg.reason && !adminTg.sent ? { telegramReason: adminTg.reason } : {}),
     });
   });
 
@@ -244,6 +259,68 @@ export function createAiRouter(): Router {
       res.status(502).json({
         error: redactSecrets(err instanceof Error ? err.message : 'Помилка NEXORA AI.'),
       });
+    }
+  });
+
+  router.post('/api/ai/agents/run', async (req: Request, res: Response) => {
+    const rawAgentId = sanitizeText(req.body?.agentId, 40);
+    const allowedAgents = new Set<ProjectAgentId>([
+      'coordinator',
+      'qualifier',
+      'followup',
+      'content',
+    ]);
+    if (!allowedAgents.has(rawAgentId as ProjectAgentId)) {
+      res.status(400).json({ error: 'Оберіть коректного агента управління.' });
+      return;
+    }
+
+    const focusNote = sanitizeText(req.body?.focusNote, 500);
+    const rawLeads = Array.isArray(req.body?.leads) ? req.body.leads : [];
+    const leads = rawLeads.slice(0, 40).map((l: Record<string, unknown>) => ({
+      id: sanitizeText(l?.id, 128),
+      company_name: sanitizeText(l?.company_name, 160),
+      contact_name: sanitizeText(l?.contact_name, 120),
+      contact_info: sanitizeText(l?.contact_info, 180),
+      category: sanitizeText(l?.category, 100),
+      status: sanitizeText(l?.status, 40),
+      potential_amount: sanitizePositiveInt(l?.potential_amount, 0),
+      needs: sanitizeText(l?.needs, 600),
+      next_action: sanitizeText(l?.next_action, 250),
+      reminder_at: sanitizeText(l?.reminder_at, 40),
+      updated_at: sanitizeText(l?.updated_at, 40),
+    })).filter((l: { id: string; company_name: string }) => Boolean(l.id && l.company_name));
+
+    const rawInvoices = Array.isArray(req.body?.invoices) ? req.body.invoices : [];
+    const invoices = rawInvoices.slice(0, 30).map((inv: Record<string, unknown>) => ({
+      invoice_number: sanitizeText(inv?.invoice_number, 64),
+      company_name: sanitizeText(inv?.company_name, 160),
+      title: sanitizeText(inv?.title, 180),
+      total_amount: sanitizePositiveInt(inv?.total_amount, 0),
+      status: sanitizeText(inv?.status, 40),
+    })).filter((inv: { invoice_number: string }) => Boolean(inv.invoice_number));
+
+    const rawServices = Array.isArray(req.body?.services) ? req.body.services : [];
+    const services = rawServices.slice(0, 20).map((s: Record<string, unknown>) => ({
+      name: sanitizeText(s?.name, 140),
+      price_uah: sanitizePositiveInt(s?.price_uah, 0),
+      billing_type: sanitizeText(s?.billing_type, 40) || 'Проєкт',
+      timeline: sanitizeText(s?.timeline, 80),
+    })).filter((s: { name: string }) => Boolean(s.name));
+
+    try {
+      const output = await runProjectAgent({
+        agentId: rawAgentId as ProjectAgentId,
+        focusNote: focusNote || undefined,
+        leads,
+        invoices,
+        services,
+      });
+      res.json(output);
+    } catch (err) {
+      const message = formatGeminiError(err);
+      safeLogError('ai/agents/run', message);
+      res.status(502).json({ error: message });
     }
   });
 

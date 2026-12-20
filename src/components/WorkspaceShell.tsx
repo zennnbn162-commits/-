@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
+  Activity,
   Bot,
   Briefcase,
   Cpu,
   Globe,
+  Layers,
   LayoutDashboard,
   LogOut,
   Megaphone,
@@ -18,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { AdsMarketingView } from './workspace/AdsMarketingView';
+import { AgentsTeamView } from './workspace/AgentsTeamView';
 import { AutomationView } from './workspace/AutomationView';
 import type { BannerExportPayload } from './workspace/BannerGenerator';
 import { BotCraftView } from './workspace/BotCraftView';
@@ -26,6 +29,7 @@ import { CrmView } from './workspace/CrmView';
 import { DashboardView } from './workspace/DashboardView';
 import { EcosystemModulesView } from './workspace/EcosystemModulesView';
 import { LeadFinderView } from './workspace/LeadFinderView';
+import { LiveSystemView } from './workspace/LiveSystemView';
 import { MarketingHub, type PendingMarketingBanner } from './workspace/MarketingHub';
 import { SalesAgentView } from './workspace/SalesAgentView';
 import { ServicesCatalogView } from './workspace/ServicesCatalogView';
@@ -40,6 +44,8 @@ interface WorkspaceShellProps {
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Панель керування', icon: LayoutDashboard },
+  { id: 'live-system', label: 'Жива схема', icon: Activity },
+  { id: 'agents', label: 'AI-агенти', icon: Layers },
   { id: 'finder', label: 'Пошук клієнтів', icon: Search },
   { id: 'crm', label: 'CRM та оплати', icon: Users },
   { id: 'sales-agent', label: 'AI Sales Agent', icon: Bot },
@@ -211,6 +217,16 @@ export function WorkspaceShell({
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto print:p-0 print:max-w-none">
           {activeTab === 'dashboard' && (
             <DashboardView token={token} onNavigateTab={handleSelectTab} />
+          )}
+          {activeTab === 'live-system' && (
+            <LiveSystemView token={token} onNavigateTab={handleSelectTab} />
+          )}
+          {activeTab === 'agents' && (
+            <AgentsTeamView
+              token={token}
+              onNavigateTab={handleSelectTab}
+              onOpenAiAgentForLead={handleOpenAiAgentForLead}
+            />
           )}
           {activeTab === 'finder' && (
             <LeadFinderView

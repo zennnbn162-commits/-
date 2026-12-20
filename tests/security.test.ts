@@ -2073,4 +2073,131 @@ test('Telegram polling backs off on timeout or HTTP 409/401 instead of spamming 
   }
 });
 
+test('Contact import parser handles CSV, vCard, raw lines with duplicate detection and SMS/tel links', async () => {
+  const { parseContactsText } = await import('../src/lib/contactImport.ts');
+  const { buildContactSendLinks } = await import('../src/lib/contactLinks.ts');
+
+  const existing = [
+    {
+      id: 'lead_1',
+      company_name: 'Aura Salon',
+      contact_name: 'Олена',
+      contact_info: '+380671234567',
+      source: 'CRM',
+      category: 'Салони краси',
+      needs: '',
+      potential_amount: 15000,
+      status: 'Новий' as const,
+      next_action: '',
+      reminder_at: '',
+      ai_analysis: '',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+  ];
+
+  const defaults = {
+    category: 'Локальний малий бізнес',
+    potentialAmount: 14000,
+    source: 'Імпорт контактів',
+    nextAction: 'Перше повідомлення з КП',
+  };
+
+  const csvRows = parseContactsText(
+    '\uFEFFКомпанія;Контактна особа;Телефон;Telegram;Сума\nAura Duplicate;Олена;0671234567;@aura_dup;12000\nКава Плюс;Ігор;+380509876543;@kava_plus;19000',
+    defaults,
+    existing
+  );
+  assert.equal(csvRows.length, 2);
+  assert.equal(csvRows[0].isDuplicate, true);
+  assert.equal(csvRows[1].isDuplicate, false);
+  assert.equal(csvRows[1].company_name, 'Кава Плюс');
+  assert.equal(csvRows[1].potential_amount, 19000);
+  assert.match(csvRows[1].contact_info, /@kava_plus/);
+
+  const vcfRows = parseContactsText(
+    'BEGIN:VCARD\nVERSION:3.0\nFN:Максим Петров\nORG:Автосервіс Макс\nTEL:+380931112233\nEMAIL:max@auto.ua\nNOTE:Потрібен бот\nEND:VCARD',
+    defaults,
+    existing
+  );
+  assert.equal(vcfRows.length, 1);
+  assert.equal(vcfRows[0].company_name, 'Автосервіс Макс');
+  assert.equal(vcfRows[0].needs, 'Потрібен бот');
+  assert.equal(vcfRows[0].isDuplicate, false);
+
+  const rawRows = parseContactsText('Студія Бров +380631231231\n@fresh_shop', defaults, existing);
+  assert.equal(rawRows.length, 2);
+  assert.match(rawRows[0].contact_info, /380631231231/);
+  assert.equal(rawRows[1].contact_info, '@fresh_shop');
+
+  const links = buildContactSendLinks('067 123 45 67', 'Добрий день!', 'КП');
+  assert.match(links.smsHref, /^sms:\+380671234567\?body=/);
+  assert.equal(links.telHref, 'tel:+380671234567');
+  assert.match(links.waHref, /^https:\/\/wa\.me\/380671234567\?text=/);
+});
+
+test('Live system health endpoint requires auth, returns real node graph, and recent logs redact secrets', async () => {
+  // 1. Unauthenticated request must return 401
+  const unauthRes = await fetch(`${baseUrl}/api/system/live-health`);
+  assert.equal(unauthRes.status, 401);
+
+  const unauthProbeRes = await fetch(`${baseUrl}/api/system/live-health/probe-ai`, {
+    method: 'POST',
+  });
+  assert.equal(unauthProbeRes.status, 401);
+
+  // 2. Logger ring buffer retains warn/error entries with secrets redacted
+  const loggerMod = await import('../server/logger.ts');
+  loggerMod.logWarn(
+    'test.live_health',
+    'Bearer secret-jwt-token-xyz123 https://api.telegram.org/bot12345:AAFakeSecret/getMe',
+    {
+      token: 'must-redact',
+    }
+  );
+  const logs = loggerMod.getRecentLogs({ levels: ['warn'], limit: 10 });
+  const entry = logs.find((l) => l.scope === 'test.live_health');
+  assert.ok(entry, 'Expected warning entry in getRecentLogs');
+  assert.equal(entry.message.includes('secret-jwt-token-xyz123'), false);
+  assert.equal(entry.message.includes('AAFakeSecret'), false);
+
+  // 3. Health router returns full node/edge/issues/jobs payload
+  const { createSystemHealthRouter } = await import('../server/routes/health.ts');
+  const express = (await import('express')).default;
+  const localApp = express();
+  localApp.use(createSystemHealthRouter());
+  let localServer: http.Server | null = null;
+  try {
+    await new Promise<void>((resolve) => {
+      localServer = localApp.listen(0, '127.0.0.1', resolve);
+    });
+    const addr = localServer!.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/system/live-health`);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as {
+      checkedAt: string;
+      uptimeSec: number;
+      memoryRssMb: number;
+      backend: string;
+      nodes: Array<{ id: string; status: string }>;
+      edges: Array<{ id: string; from: string; to: string }>;
+      recentIssues: Array<{ howToFix: string }>;
+      recentJobs: unknown[];
+    };
+    assert.ok(data.checkedAt);
+    assert.equal(typeof data.memoryRssMb, 'number');
+    assert.ok(data.nodes.length >= 10);
+    assert.ok(data.edges.length >= 8);
+    assert.ok(Array.isArray(data.recentIssues));
+    assert.ok(Array.isArray(data.recentJobs));
+    assert.ok(data.nodes.some((n) => n.id === 'api_server'));
+    assert.ok(data.nodes.some((n) => n.id === 'gemini'));
+    assert.ok(data.nodes.some((n) => n.id === 'telegram'));
+    assert.ok(data.recentIssues.some((i) => typeof i.howToFix === 'string' && i.howToFix.length > 0));
+  } finally {
+    if (localServer) {
+      await new Promise<void>((resolve) => localServer!.close(() => resolve()));
+    }
+  }
+});
 

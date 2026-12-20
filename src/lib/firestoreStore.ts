@@ -693,6 +693,77 @@ export async function createLead(
   };
 }
 
+export async function importLeadsBatch(
+  rows: Array<{
+    company_name: string;
+    contact_name?: string;
+    contact_info: string;
+    source?: string;
+    category?: string;
+    needs?: string;
+    potential_amount?: number;
+    next_action?: string;
+  }>
+): Promise<{ importedCount: number; ids: string[] }> {
+  const validRows = rows
+    .map((r) => {
+      const companyName = clip(r.company_name, 160);
+      const contactInfo = clip(r.contact_info, 180);
+      if (!companyName || !contactInfo) return null;
+      return {
+        company_name: companyName,
+        contact_name: clip(r.contact_name, 120) || companyName,
+        contact_info: contactInfo,
+        source: clip(r.source, 80) || 'Імпорт контактів',
+        category: clip(r.category, 100) || 'Локальний малий бізнес',
+        needs: clip(r.needs, 1500),
+        potential_amount: toInt(r.potential_amount, 0),
+        next_action: clip(r.next_action, 250) || 'Перше повідомлення з КП',
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  if (validRows.length === 0) {
+    throw new Error('Немає валідних контактів для імпорту.');
+  }
+
+  const now = nowIso();
+  const ids: string[] = [];
+  const chunkSize = 400;
+
+  try {
+    for (let i = 0; i < validRows.length; i += chunkSize) {
+      const chunk = validRows.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        const id = newId('lead');
+        ids.push(id);
+        batch.set(doc(db, 'leads', id), {
+          company_name: item.company_name,
+          contact_name: item.contact_name,
+          contact_info: item.contact_info,
+          source: item.source,
+          category: item.category,
+          needs: item.needs,
+          potential_amount: item.potential_amount,
+          status: 'Новий',
+          next_action: item.next_action,
+          reminder_at: '',
+          ai_analysis: '',
+          created_at: now,
+          updated_at: now,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+    return { importedCount: ids.length, ids };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'leads');
+  }
+}
+
 export async function updateLead(
   id: string,
   patch: Partial<{

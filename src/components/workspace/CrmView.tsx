@@ -2,18 +2,24 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   Bell,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   FileText,
   Link2,
+  ListChecks,
   Plus,
   Search,
   Send,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { apiRequest, formatDateTime, formatUah } from '../../lib/api';
+import { exportLeadsToCsv } from '../../lib/contactImport';
 import { buildContactSendLinks } from '../../lib/contactLinks';
+import { ContactImportModal } from './ContactImportModal';
+import { ContactQueueModal } from './ContactQueueModal';
 import { appendStudioSignature, loadStudioBrandCard } from '../../lib/studioBrandCard';
 import {
   addLeadInteraction,
@@ -56,10 +62,13 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   const [error, setError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<string>('Усі');
+  const [sourceFilter, setSourceFilter] = useState<string>('Усі');
   const [searchQ, setSearchQ] = useState('');
   const [selectedLead, setSelectedLead] = useState<LeadItem | null>(null);
 
   const [showNewModal, setShowNewModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [queueSnapshot, setQueueSnapshot] = useState<{ title: string; leads: LeadItem[] } | null>(null);
   const [newLeadForm, setNewLeadForm] = useState({
     company_name: '',
     contact_name: '',
@@ -384,16 +393,46 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
     }
   }
 
+  const availableSources = Array.from(
+    new Set(leads.map((l) => (l.source || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b, 'uk'));
+
   const filteredLeads = leads.filter((l) => {
     const matchStatus = statusFilter === 'Усі' || l.status === statusFilter;
+    const matchSource = sourceFilter === 'Усі' || l.source === sourceFilter;
     const q = searchQ.trim().toLowerCase();
     const matchQ =
       !q ||
       l.company_name.toLowerCase().includes(q) ||
       l.contact_name.toLowerCase().includes(q) ||
       l.contact_info.toLowerCase().includes(q);
-    return matchStatus && matchQ;
+    return matchStatus && matchSource && matchQ;
   });
+
+  function handleExportCsv() {
+    const csv = exportLeadsToCsv(filteredLeads);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nexora-crm-contacts-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setWorkflowNotice(`Експортовано контактів у CSV: ${filteredLeads.length}.`);
+  }
+
+  function handleOpenQueue() {
+    const list = filteredLeads.length > 0 ? filteredLeads : leads.filter((l) => l.status === 'Новий');
+    const label =
+      sourceFilter !== 'Усі'
+        ? sourceFilter
+        : statusFilter !== 'Усі'
+          ? `Статус: ${statusFilter}`
+          : 'Відфільтровані контакти';
+    setQueueSnapshot({ title: label, leads: list });
+  }
 
   const selectedLeadInvoices = selectedLead
     ? invoices.filter((inv) => inv.lead_id === selectedLead.id)
@@ -423,14 +462,43 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowNewModal(true)}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors cursor-pointer self-start sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          Новий клієнт
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setShowImportModal(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] hover:border-cyan-500 text-slate-800 dark:text-slate-100 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5 text-cyan-500" />
+            Завантажити контакти
+          </button>
+          <button
+            type="button"
+            disabled={leads.length === 0}
+            onClick={handleOpenQueue}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <ListChecks className="w-3.5 h-3.5" />
+            Працювати по черзі
+          </button>
+          <button
+            type="button"
+            disabled={filteredLeads.length === 0}
+            onClick={handleExportCsv}
+            title="Експортувати поточний список у CSV"
+            className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1322] hover:border-cyan-500 text-slate-700 dark:text-slate-200 disabled:opacity-40 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowNewModal(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            Новий клієнт
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -576,15 +644,32 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
           ))}
         </div>
 
-        <div className="relative w-full lg:w-72">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQ}
-            onChange={(e) => setSearchQ(e.target.value)}
-            placeholder="Пошук компанії або контакту..."
-            className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
-          />
+        <div className="flex flex-col sm:flex-row gap-2 w-full lg:w-auto">
+          {availableSources.length > 0 && (
+            <select
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+              aria-label="Фільтр за джерелом"
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] text-xs font-medium text-slate-800 dark:text-slate-200"
+            >
+              <option value="Усі">Усі джерела</option>
+              {availableSources.map((src) => (
+                <option key={src} value={src}>
+                  {src}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="relative w-full lg:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+              placeholder="Пошук компанії або контакту..."
+              className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] text-sm text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
+            />
+          </div>
         </div>
       </div>
 
@@ -840,6 +925,24 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                           Viber
                         </a>
                       )}
+                      {links.smsHref && (
+                        <a
+                          href={links.smsHref}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-[11px] font-semibold hover:border-cyan-500"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          SMS
+                        </a>
+                      )}
+                      {links.telHref && (
+                        <a
+                          href={links.telHref}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:border-cyan-500"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Дзвінок
+                        </a>
+                      )}
                       {links.mailHref && (
                         <a
                           href={links.mailHref}
@@ -938,7 +1041,7 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                     const proposalText = proposalUrl
                       ? `${baseProposalText}\n\nПереглянути пропозицію / PDF:\n${proposalUrl}`
                       : baseProposalText;
-                    const { tgHref, waHref, viberHref, mailHref, igHref, fbHref, portalHref, portalLabel } =
+                    const { tgHref, waHref, viberHref, smsHref, mailHref, igHref, fbHref, portalHref, portalLabel } =
                       buildContactSendLinks(
                         selectedLead.contact_info,
                         proposalText,
@@ -1112,6 +1215,15 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                             >
                               <ExternalLink className="w-3 h-3" />
                               Viber
+                            </a>
+                          )}
+                          {smsHref && (
+                            <a
+                              href={smsHref}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-[11px] font-semibold hover:border-cyan-500"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              SMS
                             </a>
                           )}
                           {mailHref && (
@@ -1345,6 +1457,32 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
             </form>
           </div>
         </div>
+      )}
+
+      {showImportModal && (
+        <ContactImportModal
+          existingLeads={leads}
+          onClose={() => setShowImportModal(false)}
+          onImported={async ({ count, source }) => {
+            setShowImportModal(false);
+            setSourceFilter(source);
+            setStatusFilter('Новий');
+            setWorkflowNotice(
+              `Імпортовано контактів у CRM: ${count} (джерело: «${source}»). Натисніть «Працювати по черзі», щоб почати розсилку.`
+            );
+            await loadData();
+          }}
+        />
+      )}
+
+      {queueSnapshot && (
+        <ContactQueueModal
+          leads={queueSnapshot.leads}
+          title={queueSnapshot.title}
+          onClose={() => setQueueSnapshot(null)}
+          onChanged={loadData}
+          onOpenAiAgentForLead={onOpenAiAgentForLead}
+        />
       )}
     </div>
   );

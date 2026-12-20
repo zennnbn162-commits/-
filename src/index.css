@@ -30,6 +30,25 @@
   text-wrap: balance;
 }
 
+@keyframes live-flow-dash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.live-flow-dash {
+  stroke-dasharray: 6 6;
+  animation: live-flow-dash 1.2s linear infinite;
+}
+
+.live-flow-dash-slow {
+  stroke-dasharray: 5 7;
+  animation: live-flow-dash 2.2s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

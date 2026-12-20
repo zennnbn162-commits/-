@@ -4,6 +4,8 @@ export interface ContactSendLinks {
   tgHref: string;
   waHref: string;
   viberHref: string;
+  smsHref: string;
+  telHref: string;
   mailHref: string;
   igHref: string;
   fbHref: string;
@@ -23,6 +25,8 @@ export function buildContactSendLinks(
       tgHref: '',
       waHref: '',
       viberHref: '',
+      smsHref: '',
+      telHref: '',
       mailHref: '',
       igHref: '',
       fbHref: '',
@@ -80,6 +84,8 @@ export function buildContactSendLinks(
       : '';
   const waHref = phoneIntl ? `https://wa.me/${phoneIntl}?text=${encodedText}` : '';
   const viberHref = phoneIntl ? `viber://chat?number=%2B${phoneIntl}` : '';
+  const smsHref = phoneIntl ? `sms:+${phoneIntl}?body=${encodedText}` : '';
+  const telHref = phoneIntl ? `tel:+${phoneIntl}` : '';
   const mailHref = emailMatch
     ? `mailto:${emailMatch[0]}?subject=${encodeURIComponent(emailSubject)}&body=${encodedText}`
     : '';
@@ -126,6 +132,8 @@ export function buildContactSendLinks(
     tgHref,
     waHref,
     viberHref,
+    smsHref,
+    telHref,
     mailHref,
     igHref,
     fbHref,

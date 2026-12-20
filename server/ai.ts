@@ -919,3 +919,276 @@ export async function generateBannerCopy(input: {
         : '#nexora #автоматизація #бізнес #crm',
   };
 }
+
+export type ProjectAgentId = 'coordinator' | 'qualifier' | 'followup' | 'content';
+
+export interface AgentActionProposal {
+  id: string;
+  agentId: ProjectAgentId;
+  actionType: 'lead_task' | 'followup_message' | 'proposal_draft' | 'content_draft';
+  priority: 'Високий' | 'Середній' | 'Низький';
+  title: string;
+  rationale: string;
+  leadId?: string;
+  companyName?: string;
+  contactInfo?: string;
+  recommendedStatus?: string;
+  reminderDays?: number;
+  estimatedAmountUah?: number;
+  platform?: string;
+  draftText: string;
+  hashtags?: string;
+}
+
+export interface ProjectAgentOutput {
+  agentId: ProjectAgentId;
+  summary: string;
+  actions: AgentActionProposal[];
+  generatedAt: string;
+}
+
+export async function runProjectAgent(input: {
+  agentId: ProjectAgentId;
+  focusNote?: string;
+  leads: Array<{
+    id: string;
+    company_name: string;
+    contact_name: string;
+    contact_info: string;
+    category: string;
+    status: string;
+    potential_amount: number;
+    needs: string;
+    next_action: string;
+    reminder_at: string;
+    updated_at: string;
+  }>;
+  invoices: Array<{
+    invoice_number: string;
+    company_name?: string;
+    title: string;
+    total_amount: number;
+    status: string;
+  }>;
+  services: Array<{
+    name: string;
+    price_uah: number;
+    billing_type: string;
+    timeline?: string;
+  }>;
+}): Promise<ProjectAgentOutput> {
+  const ai = getAiClient();
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const validLeadIds = new Set(input.leads.map((l) => l.id));
+  const leadsById = new Map(input.leads.map((l) => [l.id, l]));
+
+  const leadsSummary = input.leads
+    .slice(0, 30)
+    .map(
+      (l) =>
+        `[id=${l.id}] ${l.company_name} (${l.category}) | статус: ${l.status} | сума: ${l.potential_amount}₴ | контакт: ${l.contact_info} | нагадування: ${l.reminder_at || 'немає'} | дія: ${l.next_action || '—'} | потреби: ${(l.needs || 'не вказано').slice(0, 160)}`
+    )
+    .join('\n');
+
+  const invoicesSummary = input.invoices
+    .slice(0, 20)
+    .map(
+      (inv) =>
+        `${inv.invoice_number} | ${inv.company_name || '—'} | ${inv.title} | ${inv.total_amount}₴ | статус: ${inv.status}`
+    )
+    .join('\n');
+
+  const servicesSummary = input.services
+    .slice(0, 15)
+    .map(
+      (s) =>
+        `- ${s.name} (від ${s.price_uah}₴ / ${s.billing_type}${s.timeline ? `, ${s.timeline}` : ''})`
+    )
+    .join('\n');
+
+  const roleInstructions: Record<ProjectAgentId, string> = {
+    coordinator: `Ти — головний AI-координатор (директор з операцій) цифрової студії NEXORA DIGITAL LAB.
+Проаналізуй всю воронку CRM, прострочені нагадування (${todayIso}) та рахунки.
+Сформуй коротке управлінське зведення (3-4 речення) та РІВНО 3–5 найважливіших конкретних дій на сьогодні.
+Використовуй actionType: "lead_task" (поставити задачу/нагадування по існуючому ліду), "followup_message" (надіслати нагадування клієнту), "proposal_draft" (підготувати КП/рахунок) або "content_draft" (ідея поста для залучення нових лідів).
+Якщо дія стосується клієнта з CRM — ОБОВ'ЯЗКОВО передавай його точний leadId зі списку [id=...].`,
+
+    qualifier: `Ти — AI-агент кваліфікації лідів та комерційних пропозицій NEXORA DIGITAL LAB.
+Обери до 4 найперспективніших лідів зі статусом "Новий" (якщо таких немає — з інших активних).
+Для кожного підготуй дію типу "proposal_draft" або "followup_message": підбери реальну послугу з каталогу, оціни реалістичний бюджет у грн (estimatedAmountUah) і напиши короткий, живий текст першого повідомлення або структурованої пропозиції українською мовою.
+Обов'язково передавай точний leadId зі списку.`,
+
+    followup: `Ти — AI-агент follow-up і дотиску угод NEXORA DIGITAL LAB.
+Сьогоднішня дата: ${todayIso}. Переглянь клієнтів у статусах "Контакт", "Переговори", "Пропозиція" або з простроченим нагадуванням.
+Підготуй до 4 дій типу "followup_message" (із готовим ввічливим повідомленням для повторного контакту без тиску і нагадуванням через 1–3 дні).
+Обов'язково передавай точний leadId зі списку.`,
+
+    content: `Ти — AI контент-агент NEXORA DIGITAL LAB.
+Проаналізуй найчастіші ніші клієнтів у CRM та каталог послуг студії.
+Запропонуй 3 готові чернетки постів (actionType: "content_draft") під різні платформи ("Telegram", "Instagram", "TikTok").
+Кожна чернетка повинна містити заголовок у полі title, готовий текст поста у полі draftText, платформу у полі platform та 4-6 хештегів у полі hashtags.`,
+  };
+
+  const focusClause = input.focusNote?.trim()
+    ? `\nДодаткова вказівка керівника: ${input.focusNote.trim()}\n`
+    : '';
+
+  const prompt = `${roleInstructions[input.agentId]}
+${focusClause}
+Правила:
+- Пиши живою, діловою українською мовою без води, штампів і вигаданих гарантій.
+- НЕ вигадуй неіснуючі leadId — використовуй лише реальні id зі списку нижче (або залишай порожнім для content_draft).
+- Поверни валідний JSON за схемою.
+
+Сьогодні: ${todayIso}
+
+Каталог послуг NEXORA:
+${servicesSummary || '(каталог порожній)'}
+
+Активні ліди CRM (${input.leads.length}):
+${leadsSummary || '(у CRM поки немає лідів)'}
+
+Рахунки та КП (${input.invoices.length}):
+${invoicesSummary || '(рахунків поки немає)'}`;
+
+  const response = await generateWithResilience(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: {
+              type: Type.STRING,
+              description: 'Стисле управлінське зведення результату роботи агента (2–4 речення).',
+            },
+            actions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  actionType: {
+                    type: Type.STRING,
+                    description: 'lead_task | followup_message | proposal_draft | content_draft',
+                  },
+                  priority: {
+                    type: Type.STRING,
+                    description: 'Високий | Середній | Низький',
+                  },
+                  title: { type: Type.STRING },
+                  rationale: { type: Type.STRING },
+                  leadId: { type: Type.STRING },
+                  recommendedStatus: { type: Type.STRING },
+                  reminderDays: { type: Type.INTEGER },
+                  estimatedAmountUah: { type: Type.INTEGER },
+                  platform: { type: Type.STRING },
+                  draftText: { type: Type.STRING },
+                  hashtags: { type: Type.STRING },
+                },
+                required: ['actionType', 'priority', 'title', 'rationale', 'draftText'],
+              },
+            },
+          },
+          required: ['summary', 'actions'],
+        },
+      },
+    },
+    ['gemini-helium', 'gemini-3.5-flash-lite']
+  );
+
+  const parsed = parseJsonObject((response.text ?? '{}').trim());
+  const rawActions = Array.isArray(parsed.actions) ? parsed.actions : [];
+  const allowedActionTypes = new Set([
+    'lead_task',
+    'followup_message',
+    'proposal_draft',
+    'content_draft',
+  ]);
+  const allowedStatuses = new Set([
+    'Новий',
+    'Контакт',
+    'Переговори',
+    'Пропозиція',
+    'Замовлення',
+    'Оплата',
+  ]);
+
+  const actions: AgentActionProposal[] = rawActions
+    .slice(0, 6)
+    .map((item, idx) => {
+      const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const rawType = typeof obj.actionType === 'string' ? obj.actionType.trim() : 'lead_task';
+      const actionType = (
+        allowedActionTypes.has(rawType)
+          ? rawType
+          : input.agentId === 'content'
+            ? 'content_draft'
+            : input.agentId === 'followup'
+              ? 'followup_message'
+              : 'lead_task'
+      ) as AgentActionProposal['actionType'];
+
+      const rawPriority = typeof obj.priority === 'string' ? obj.priority.trim() : 'Середній';
+      const priority: AgentActionProposal['priority'] =
+        rawPriority === 'Високий' || rawPriority === 'Низький' ? rawPriority : 'Середній';
+
+      const candidateLeadId = typeof obj.leadId === 'string' ? obj.leadId.trim() : '';
+      const matchedLead = validLeadIds.has(candidateLeadId) ? leadsById.get(candidateLeadId) : undefined;
+      const rawStatus =
+        typeof obj.recommendedStatus === 'string' ? obj.recommendedStatus.trim() : '';
+      const reminderNum = Number(obj.reminderDays);
+      const amountNum = Number(obj.estimatedAmountUah);
+
+      return {
+        id: `act_${input.agentId}_${Date.now()}_${idx}`,
+        agentId: input.agentId,
+        actionType,
+        priority,
+        title:
+          typeof obj.title === 'string' && obj.title.trim()
+            ? obj.title.trim().slice(0, 140)
+            : 'Рекомендована дія',
+        rationale:
+          typeof obj.rationale === 'string' ? obj.rationale.trim().slice(0, 360) : '',
+        ...(matchedLead
+          ? {
+              leadId: matchedLead.id,
+              companyName: matchedLead.company_name,
+              contactInfo: matchedLead.contact_info,
+            }
+          : {}),
+        ...(allowedStatuses.has(rawStatus) ? { recommendedStatus: rawStatus } : {}),
+        ...(Number.isFinite(reminderNum) && reminderNum >= 0 && reminderNum <= 30
+          ? { reminderDays: Math.round(reminderNum) }
+          : {}),
+        ...(Number.isFinite(amountNum) && amountNum > 0 && amountNum <= 100000000
+          ? { estimatedAmountUah: Math.round(amountNum) }
+          : matchedLead?.potential_amount
+            ? { estimatedAmountUah: matchedLead.potential_amount }
+            : {}),
+        ...(typeof obj.platform === 'string' && obj.platform.trim()
+          ? { platform: obj.platform.trim().slice(0, 40) }
+          : {}),
+        draftText:
+          typeof obj.draftText === 'string' ? obj.draftText.trim().slice(0, 2500) : '',
+        ...(typeof obj.hashtags === 'string' && obj.hashtags.trim()
+          ? { hashtags: obj.hashtags.trim().slice(0, 240) }
+          : {}),
+      };
+    })
+    .filter((a) => Boolean(a.title));
+
+  return {
+    agentId: input.agentId,
+    summary:
+      typeof parsed.summary === 'string' && parsed.summary.trim()
+        ? parsed.summary.trim().slice(0, 900)
+        : 'Аналіз проєкту завершено. Перевірте запропоновані дії нижче.',
+    actions,
+    generatedAt: new Date().toISOString(),
+  };
+}
+

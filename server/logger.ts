@@ -10,6 +10,36 @@ export interface RequestLogContext {
 
 const requestContextStorage = new AsyncLocalStorage<RequestLogContext>();
 
+export interface StructuredLogEntry {
+  ts: string;
+  level: 'info' | 'warn' | 'error';
+  scope: string;
+  correlationId: string;
+  method?: string;
+  path?: string;
+  message: string;
+  meta?: Record<string, unknown>;
+}
+
+const MAX_RECENT_LOGS = 120;
+const recentLogs: StructuredLogEntry[] = [];
+
+export function getRecentLogs(opts?: {
+  levels?: Array<'info' | 'warn' | 'error'>;
+  limit?: number;
+}): StructuredLogEntry[] {
+  const allowed = opts?.levels ? new Set(opts.levels) : null;
+  const limit = Math.min(MAX_RECENT_LOGS, Math.max(1, opts?.limit ?? 50));
+  const out: StructuredLogEntry[] = [];
+  for (let i = recentLogs.length - 1; i >= 0 && out.length < limit; i--) {
+    const entry = recentLogs[i];
+    if (!allowed || allowed.has(entry.level)) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
 const ENV_SECRET_NAMES = [
   'GEMINI_API_KEY',
   'API_KEY',
@@ -102,7 +132,7 @@ function writeStructuredLog(
   meta?: Record<string, unknown>
 ): void {
   const ctx = requestContextStorage.getStore();
-  const payload = {
+  const payload: StructuredLogEntry = {
     ts: new Date().toISOString(),
     level,
     scope,
@@ -112,6 +142,10 @@ function writeStructuredLog(
     message: redactSensitiveText(message),
     ...(meta ? { meta: sanitizeMeta(meta) } : {}),
   };
+  recentLogs.push(payload);
+  if (recentLogs.length > MAX_RECENT_LOGS) {
+    recentLogs.splice(0, recentLogs.length - MAX_RECENT_LOGS);
+  }
   const line = JSON.stringify(payload);
   if (level === 'error') {
     console.error(line);

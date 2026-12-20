@@ -17,6 +17,7 @@ import { createAiRouter } from './server/routes/ai.ts';
 import { createAuthRouter } from './server/routes/auth.ts';
 import { createBotsRouter } from './server/routes/bots.ts';
 import { createCrmRouter } from './server/routes/crm.ts';
+import { createSystemHealthRouter } from './server/routes/health.ts';
 import { createIntegrationsRouter } from './server/routes/integrations.ts';
 import { createPublicRouter } from './server/routes/public.ts';
 import {
@@ -206,11 +207,13 @@ export async function createNexoraApp(options: CreateNexoraAppOptions = {}) {
   app.use('/api/billboard', authMiddleware);
   app.use('/api/bot-hunter', authMiddleware);
   app.use('/api/workers', authMiddleware);
+  app.use('/api/system', authMiddleware);
 
   app.use(createCrmRouter({ firestoreClient: options.firestoreClient }));
   app.use(createBotsRouter());
   app.use(createIntegrationsRouter());
   app.use(createAiRouter());
+  app.use(createSystemHealthRouter());
 
   // Vite Dev / Static Production Setup
   if (options.withVite !== false) {

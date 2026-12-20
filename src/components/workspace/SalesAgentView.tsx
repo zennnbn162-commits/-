@@ -859,6 +859,8 @@ export function SalesAgentView({
                   tgHref,
                   waHref,
                   viberHref,
+                  smsHref,
+                  telHref,
                   mailHref,
                   igHref,
                   fbHref,
@@ -910,6 +912,24 @@ export function SalesAgentView({
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
                             Viber (текст скопіюється)
+                          </a>
+                        )}
+                        {smsHref && (
+                          <a
+                            href={smsHref}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold hover:border-cyan-500"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            SMS (з телефону / eSIM)
+                          </a>
+                        )}
+                        {telHref && (
+                          <a
+                            href={telHref}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:border-cyan-500"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            Подзвонити
                           </a>
                         )}
                         {mailHref && (
@@ -986,7 +1006,7 @@ export function SalesAgentView({
                           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          Підтвердити та надіслати
+                          Зафіксувати / надіслати через бот
                         </button>
                       </div>
                     </div>
@@ -1034,38 +1054,115 @@ export function SalesAgentView({
         </div>
       )}
 
-      {confirmSendOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] p-6 space-y-4">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-              Підтвердження відправлення клієнту
-            </h3>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              Перевірте текст перед фіксацією контакту та надсиланням. Після підтвердження запис
-              буде збережено в історії переговорів CRM.
-            </p>
-            <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-200 max-h-40 overflow-y-auto whitespace-pre-line">
-              {outreachDraft}
-            </div>
-            <div className="flex justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setConfirmSendOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
-              >
-                Скасувати
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmedSend}
-                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
-              >
-                Підтвердити відправлення
-              </button>
+      {confirmSendOpen && (() => {
+        const directLinks = buildContactSendLinks(
+          currentLead?.contact_info || '',
+          outreachDraft,
+          `Пропозиція для ${currentLead?.company_name || 'вашого бізнесу'} — NEXORA DIGITAL LAB`
+        );
+        const isNumericTgId = /^(?:tg:|chat_id:)?\s*(-?\d{5,16})$/i.test(
+          (currentLead?.contact_info || '').trim()
+        );
+        return (
+          <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+            <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] p-6 space-y-4">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                Відправлення пропозиції клієнту
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {isNumericTgId
+                  ? 'У клієнта вказано числовий Telegram chat_id — бот спробує доставити пропозицію напряму і зафіксує контакт у CRM.'
+                  : 'Telegram/Instagram забороняють боту писати першим за @username або номером телефону. Щоб доставити пропозицію САМЕ клієнту, натисніть канал нижче (текст підставиться або скопіюється), а кнопка праворуч перешле чернетку вам у Telegram і зафіксує статус «Контакт» у CRM.'}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {directLinks.tgHref && (
+                  <a
+                    href={directLinks.tgHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400 text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Telegram
+                  </a>
+                )}
+                {directLinks.waHref && (
+                  <a
+                    href={directLinks.waHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    WhatsApp
+                  </a>
+                )}
+                {directLinks.viberHref && (
+                  <a
+                    href={directLinks.viberHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => navigator.clipboard.writeText(outreachDraft)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-purple-500/40 bg-purple-500/10 text-purple-600 dark:text-purple-400 text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Viber
+                  </a>
+                )}
+                {directLinks.smsHref && (
+                  <a
+                    href={directLinks.smsHref}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    SMS
+                  </a>
+                )}
+                {directLinks.mailHref && (
+                  <a
+                    href={directLinks.mailHref}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Email
+                  </a>
+                )}
+                {directLinks.igHref && (
+                  <a
+                    href={directLinks.igHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => navigator.clipboard.writeText(outreachDraft)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-pink-500/40 bg-pink-500/10 text-pink-600 dark:text-pink-400 text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Instagram
+                  </a>
+                )}
+              </div>
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060A14] border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-200 max-h-40 overflow-y-auto whitespace-pre-line">
+                {outreachDraft}
+              </div>
+              <div className="flex justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setConfirmSendOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
+                >
+                  Скасувати
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmedSend}
+                  className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {isNumericTgId ? 'Надіслати клієнту' : 'В мій Telegram + CRM'}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
