@@ -89,18 +89,18 @@ export async function ensureInitialDataBootstrapped(): Promise<void> {
       return;
     }
 
-    const existingServicesSnap = await getDocs(collection(db, 'services')).catch((error) =>
-      handleFirestoreError(error, OperationType.LIST, 'services')
-    );
-    const existingRulesSnap = await getDocs(collection(db, 'automation_rules')).catch((error) =>
-      handleFirestoreError(error, OperationType.LIST, 'automation_rules')
-    );
-    const existingLeadsSnap = await getDocs(collection(db, 'leads')).catch((error) =>
-      handleFirestoreError(error, OperationType.LIST, 'leads')
-    );
-    const existingBotsSnap = await getDocs(collection(db, 'botcraft_bots')).catch((error) =>
-      handleFirestoreError(error, OperationType.LIST, 'botcraft_bots')
-    );
+    const existingServicesSnap = await getDocs(
+      query(collection(db, 'services'), limit(1))
+    ).catch((error) => handleFirestoreError(error, OperationType.LIST, 'services'));
+    const existingRulesSnap = await getDocs(
+      query(collection(db, 'automation_rules'), limit(1))
+    ).catch((error) => handleFirestoreError(error, OperationType.LIST, 'automation_rules'));
+    const existingLeadsSnap = await getDocs(
+      query(collection(db, 'leads'), limit(1))
+    ).catch((error) => handleFirestoreError(error, OperationType.LIST, 'leads'));
+    const existingBotsSnap = await getDocs(
+      query(collection(db, 'botcraft_bots'), limit(1))
+    ).catch((error) => handleFirestoreError(error, OperationType.LIST, 'botcraft_bots'));
 
     const now = nowIso();
     const batch = writeBatch(db);
@@ -599,7 +599,9 @@ export async function runSingleAutomationRule(
 
 export async function fetchLeads(): Promise<LeadItem[]> {
   try {
-    const snap = await getDocs(query(collection(db, 'leads'), orderBy('updated_at', 'desc')));
+    const snap = await getDocs(
+      query(collection(db, 'leads'), orderBy('updated_at', 'desc'), limit(200))
+    );
     const leads = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<LeadItem, 'id' | 'interactions'>),
@@ -610,7 +612,11 @@ export async function fetchLeads(): Promise<LeadItem[]> {
       leads.map(async (lead) => {
         try {
           const intSnap = await getDocs(
-            query(collection(db, 'leads', lead.id, 'interactions'), orderBy('created_at', 'desc'))
+            query(
+              collection(db, 'leads', lead.id, 'interactions'),
+              orderBy('created_at', 'desc'),
+              limit(25)
+            )
           );
           return {
             ...lead,
@@ -847,7 +853,9 @@ export async function addLeadInteraction(
 
 export async function fetchInvoices(): Promise<InvoiceItem[]> {
   try {
-    const snap = await getDocs(query(collection(db, 'invoices'), orderBy('created_at', 'desc')));
+    const snap = await getDocs(
+      query(collection(db, 'invoices'), orderBy('created_at', 'desc'), limit(200))
+    );
     return snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<InvoiceItem, 'id'>),
@@ -1220,7 +1228,9 @@ export async function syncLeadRemindersToServer(
 
 export async function fetchBotCraftBots(): Promise<BotCraftBot[]> {
   try {
-    const snap = await getDocs(query(collection(db, 'botcraft_bots'), orderBy('created_at', 'desc')));
+    const snap = await getDocs(
+      query(collection(db, 'botcraft_bots'), orderBy('created_at', 'desc'), limit(100))
+    );
     return snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<BotCraftBot, 'id'>),
@@ -1312,7 +1322,9 @@ export async function deleteBotCraftBot(id: string): Promise<void> {
 
 export async function fetchContentItems(): Promise<ContentItem[]> {
   try {
-    const snap = await getDocs(query(collection(db, 'content_items'), orderBy('created_at', 'desc')));
+    const snap = await getDocs(
+      query(collection(db, 'content_items'), orderBy('created_at', 'desc'), limit(200))
+    );
     return snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<ContentItem, 'id'>),
@@ -1382,7 +1394,9 @@ export async function deleteContentItem(id: string): Promise<void> {
 
 export async function fetchAdCampaigns(): Promise<AdCampaign[]> {
   try {
-    const snap = await getDocs(query(collection(db, 'ad_campaigns'), orderBy('created_at', 'desc')));
+    const snap = await getDocs(
+      query(collection(db, 'ad_campaigns'), orderBy('created_at', 'desc'), limit(100))
+    );
     return snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<AdCampaign, 'id'>),
@@ -1467,7 +1481,7 @@ export async function deleteAdCampaign(id: string): Promise<void> {
 export async function fetchIoTProjects(): Promise<IoTMobileProject[]> {
   try {
     const snap = await getDocs(
-      query(collection(db, 'iot_mobile_projects'), orderBy('created_at', 'desc'))
+      query(collection(db, 'iot_mobile_projects'), orderBy('created_at', 'desc'), limit(100))
     );
     return snap.docs.map((d) => ({
       id: d.id,

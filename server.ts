@@ -215,6 +215,16 @@ export async function createNexoraApp(options: CreateNexoraAppOptions = {}) {
   app.use(createAiRouter());
   app.use(createSystemHealthRouter());
 
+  // Final safe error handler for API routes (no stack trace leaks)
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    logError('http.unhandled', err);
+    if (res.headersSent) return;
+    res.status(500).json({
+      error: 'Внутрішня помилка сервера. Спробуйте повторити запит пізніше.',
+      code: 'INTERNAL_SERVER_ERROR',
+    });
+  });
+
   // Vite Dev / Static Production Setup
   if (options.withVite !== false) {
     if (!isProd) {

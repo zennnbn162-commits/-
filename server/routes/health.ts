@@ -8,7 +8,7 @@ import {
   isTelegramPollDue,
 } from '../botLeadHunter.ts';
 import { getIntegrationsStatus } from '../integrations.ts';
-import { getRecentLogs, logInfo, redactSensitiveText } from '../logger.ts';
+import { getRecentLogs, logError, logInfo, redactSensitiveText } from '../logger.ts';
 import {
   getDailyReminderSummary,
   getProposalEventsSnapshot,
@@ -91,10 +91,11 @@ export function createSystemHealthRouter(): Router {
   const router = Router();
 
   router.get('/api/system/live-health', async (req: Request, res: Response) => {
-    const forceRefresh = req.query.refresh === '1';
-    const checkedAt = new Date().toISOString();
-    const uptimeSec = Math.round(process.uptime());
-    const memoryRssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+    try {
+      const forceRefresh = req.query.refresh === '1';
+      const checkedAt = new Date().toISOString();
+      const uptimeSec = Math.round(process.uptime());
+      const memoryRssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
 
     const [jobsSnap, tgDiag] = await Promise.all([
       getJobsSnapshot().catch(() => ({
@@ -474,6 +475,10 @@ export function createSystemHealthRouter(): Router {
       recentIssues,
       recentJobs: jobsSnap.recentHistory.slice(0, 15),
     });
+    } catch (err) {
+      logError('health.live_health', err);
+      res.status(500).json({ error: 'Не вдалося зібрати стан системи.' });
+    }
   });
 
   router.post('/api/system/live-health/probe-ai', async (_req: Request, res: Response) => {

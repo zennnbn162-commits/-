@@ -351,25 +351,30 @@ export function createPublicRouter(options: PublicRouterOptions = {}): Router {
       return;
     }
 
-    const outcome = await recordPublicProposalEvent({
-      token,
-      event: eventRaw,
-      invoiceId: sanitizeText(req.body?.invoiceId, 128),
-      invoiceNumber: sanitizeText(req.body?.invoiceNumber, 64),
-      clientCompany: sanitizeText(req.body?.clientCompany, 160),
-      totalAmount: Number(req.body?.totalAmount) || 0,
-      acceptedByName: sanitizeText(req.body?.acceptedByName, 120),
-      acceptedContact: sanitizeText(req.body?.acceptedContact, 180),
-      acceptedComment: sanitizeText(req.body?.acceptedComment, 600),
-    });
+    try {
+      const outcome = await recordPublicProposalEvent({
+        token,
+        event: eventRaw,
+        invoiceId: sanitizeText(req.body?.invoiceId, 128),
+        invoiceNumber: sanitizeText(req.body?.invoiceNumber, 64),
+        clientCompany: sanitizeText(req.body?.clientCompany, 160),
+        totalAmount: Number(req.body?.totalAmount) || 0,
+        acceptedByName: sanitizeText(req.body?.acceptedByName, 120),
+        acceptedContact: sanitizeText(req.body?.acceptedContact, 180),
+        acceptedComment: sanitizeText(req.body?.acceptedComment, 600),
+      });
 
-    res.json({
-      ok: outcome.ok,
-      accepted: outcome.state.accepted,
-      acceptedAt: outcome.state.acceptedAt,
-      viewedCount: outcome.state.viewedCount,
-      telegramSent: outcome.telegramSent,
-    });
+      res.json({
+        ok: outcome.ok,
+        accepted: outcome.state.accepted,
+        acceptedAt: outcome.state.acceptedAt,
+        viewedCount: outcome.state.viewedCount,
+        telegramSent: outcome.telegramSent,
+      });
+    } catch (err) {
+      logWarn('public.proposal_event', err instanceof Error ? err.message : 'Event error');
+      res.status(500).json({ error: 'Не вдалося зафіксувати подію пропозиції.' });
+    }
   });
 
   return router;

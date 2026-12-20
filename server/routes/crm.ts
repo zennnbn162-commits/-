@@ -174,8 +174,13 @@ export function createCrmRouter(options: CrmRouterOptions = {}): Router {
       res.status(400).json({ error: 'Некоректний токен пропозиції.' });
       return;
     }
-    await removeProposalEventByToken(token);
-    res.json({ ok: true });
+    try {
+      await removeProposalEventByToken(token);
+      res.json({ ok: true });
+    } catch (err) {
+      logError('crm.delete_proposal_event', err);
+      res.status(500).json({ error: 'Не вдалося видалити запис події пропозиції.' });
+    }
   });
 
   router.get('/api/crm/reminders', (_req: Request, res: Response) => {
@@ -206,24 +211,34 @@ export function createCrmRouter(options: CrmRouterOptions = {}): Router {
   });
 
   router.post('/api/crm/reminders/sync', async (req: Request, res: Response) => {
-    const leads = Array.isArray(req.body?.leads) ? req.body.leads : [];
-    const summary = await syncLeadsForDailyReminders(leads);
-    res.json({ ok: true, summary });
+    try {
+      const leads = Array.isArray(req.body?.leads) ? req.body.leads : [];
+      const summary = await syncLeadsForDailyReminders(leads);
+      res.json({ ok: true, summary });
+    } catch (err) {
+      logError('crm.reminders_sync', err);
+      res.status(500).json({ error: 'Не вдалося синхронізувати нагадування.' });
+    }
   });
 
   router.post('/api/crm/reminders/send-now', async (req: Request, res: Response) => {
-    if (Array.isArray(req.body?.leads)) {
-      await syncLeadsForDailyReminders(req.body.leads);
+    try {
+      if (Array.isArray(req.body?.leads)) {
+        await syncLeadsForDailyReminders(req.body.leads);
+      }
+      const result = await sendDailyReminderDigest('manual');
+      if (!result.sent) {
+        res.status(400).json({
+          error: result.reason || 'Не вдалося надіслати Telegram-звіт. Перевірте підключення бота.',
+          summary: result.summary,
+        });
+        return;
+      }
+      res.json({ ok: true, sent: true, summary: result.summary });
+    } catch (err) {
+      logError('crm.reminders_send', err);
+      res.status(500).json({ error: 'Помилка при відправці щоденного зведення в Telegram.' });
     }
-    const result = await sendDailyReminderDigest('manual');
-    if (!result.sent) {
-      res.status(400).json({
-        error: result.reason || 'Не вдалося надіслати Telegram-звіт. Перевірте підключення бота.',
-        summary: result.summary,
-      });
-      return;
-    }
-    res.json({ ok: true, sent: true, summary: result.summary });
   });
 
   return router;

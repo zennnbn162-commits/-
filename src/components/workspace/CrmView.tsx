@@ -118,16 +118,24 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
         fetchLeads(),
         fetchInvoices(),
         fetchAdminPublicProposals().catch(() => [] as PublicProposalItem[]),
-        apiRequest<{ events?: ProposalActivityState[] }>('/api/crm/proposals/events', {
+        apiRequest<{
+          events?: Record<string, ProposalActivityState> | ProposalActivityState[];
+        }>('/api/crm/proposals/events', {
           token,
-        }).catch(() => ({ events: [] as ProposalActivityState[] })),
+        }).catch(() => ({ events: {} as Record<string, ProposalActivityState> })),
       ]);
       setLeads(leadsList);
       setInvoices(invoicesList);
       setPublicProposals(proposalsList);
 
       const eventsMap: Record<string, ProposalActivityState> = {};
-      for (const evt of eventsRes.events || []) {
+      const rawEvents = eventsRes?.events;
+      const eventsList = Array.isArray(rawEvents)
+        ? rawEvents
+        : rawEvents && typeof rawEvents === 'object'
+          ? Object.values(rawEvents)
+          : [];
+      for (const evt of eventsList) {
         if (evt?.token) eventsMap[evt.token] = evt;
       }
       setProposalEvents(eventsMap);

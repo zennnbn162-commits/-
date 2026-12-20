@@ -23,6 +23,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { apiRequest } from '../../lib/api';
 import {
   fetchAdCampaigns,
   fetchAdminPublicProposals,
@@ -301,13 +302,7 @@ export function LiveSystemView({ token, onNavigateTab }: LiveSystemViewProps) {
       try {
         setLoadingHealth(true);
         const url = forceRefresh ? '/api/system/live-health?refresh=1' : '/api/system/live-health';
-        const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}: не вдалося отримати стан сервера.`);
-        }
-        const data = (await res.json()) as LiveHealthResponse;
+        const data = await apiRequest<LiveHealthResponse>(url, { token });
         if (!isMountedRef.current) return;
         setHealth(data);
         setHealthError(null);
@@ -378,10 +373,17 @@ export function LiveSystemView({ token, onNavigateTab }: LiveSystemViewProps) {
   const handleProbeAi = useCallback(async () => {
     try {
       setProbingAi(true);
-      await fetch('/api/system/live-health/probe-ai', {
+      await apiRequest('/api/system/live-health/probe-ai', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        token,
       });
+      await loadHealth(false);
+    } catch (err) {
+      if (isMountedRef.current) {
+        setHealthError(
+          err instanceof Error ? `Пінг AI не вдався: ${err.message}` : 'Пінг AI не вдався.'
+        );
+      }
       await loadHealth(false);
     } finally {
       if (isMountedRef.current) setProbingAi(false);
