@@ -1015,6 +1015,15 @@ export function PublicStudio({
                       <span>Telegram-бот: @nexora2026_admin_bot</span>
                     </a>
                     <a
+                      href="https://chat.whatsapp.com/DzkcF6MyK9I7Lv8qJgVTpG"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-2.5 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+                    >
+                      <MessageSquare className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span>WhatsApp-група NEXORA</span>
+                    </a>
+                    <a
                       href="https://instagram.com/nexoratreid"
                       target="_blank"
                       rel="noreferrer"
@@ -1242,7 +1251,15 @@ export function PublicStudio({
             <span>Технології. Автоматизація. Ріст.</span>
           </div>
 
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap items-center justify-center gap-5">
+            <a
+              href="https://chat.whatsapp.com/DzkcF6MyK9I7Lv8qJgVTpG"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+            >
+              WhatsApp-група
+            </a>
             <button
               type="button"
               onClick={onToggleTheme}

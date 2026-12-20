@@ -1,8 +1,15 @@
 import 'dotenv/config';
+import dns from 'node:dns';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import { createServer as createViteServer } from 'vite';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes that do not support setDefaultResultOrder
+}
 import { closeSqliteDb } from './server/db.ts';
 import type { FirestoreCrmClient } from './server/firestoreRest.ts';
 import { correlationMiddleware, logError, logInfo, logWarn } from './server/logger.ts';

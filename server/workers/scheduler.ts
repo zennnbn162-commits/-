@@ -1,12 +1,14 @@
 import { isBillboardCycleDue } from '../billboardAutopilot.ts';
-import { isBotHunterCycleDue } from '../botLeadHunter.ts';
+import { isBotHunterCycleDue, isTelegramPollDue } from '../botLeadHunter.ts';
 import { logWarn } from '../logger.ts';
+import { isDailyReminderDue } from '../proposalsAndReminders.ts';
 import { stateStore } from '../stateStore.ts';
 import { enqueueJob, startWorkerLoop, stopWorkerLoop } from './jobQueue.ts';
 
 let billboardTickTimer: ReturnType<typeof setInterval> | null = null;
 let hunterTickTimer: ReturnType<typeof setInterval> | null = null;
 let telegramPollTickTimer: ReturnType<typeof setInterval> | null = null;
+let remindersTickTimer: ReturnType<typeof setInterval> | null = null;
 
 async function scheduleIfLeader(
   leaderLockName: string,
@@ -50,10 +52,20 @@ export function startBackgroundWorkers(): void {
 
   if (!telegramPollTickTimer) {
     telegramPollTickTimer = setInterval(() => {
+      if (!isTelegramPollDue()) return;
       void scheduleIfLeader('scheduler:telegram:enqueue', 12_000, async () => {
         await enqueueJob('telegram.poll', {}, 'scheduler-telegram');
       });
     }, 15_000);
+  }
+
+  if (!remindersTickTimer) {
+    remindersTickTimer = setInterval(() => {
+      if (!isDailyReminderDue()) return;
+      void scheduleIfLeader('scheduler:reminders:enqueue', 55_000, async () => {
+        await enqueueJob('reminders.daily', { trigger: 'schedule' }, 'scheduler-reminders');
+      });
+    }, 60_000);
   }
 }
 
@@ -69,6 +81,10 @@ export function stopBackgroundWorkers(): void {
   if (telegramPollTickTimer) {
     clearInterval(telegramPollTickTimer);
     telegramPollTickTimer = null;
+  }
+  if (remindersTickTimer) {
+    clearInterval(remindersTickTimer);
+    remindersTickTimer = null;
   }
   stopWorkerLoop();
 }

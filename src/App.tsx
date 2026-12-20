@@ -6,13 +6,24 @@
 import { useEffect, useRef, useState } from 'react';
 import { onIdTokenChanged, signOut, type User } from 'firebase/auth';
 import { AuthGate } from './components/AuthGate';
+import { PublicProposalView } from './components/PublicProposalView';
 import { PublicStudio } from './components/PublicStudio';
 import { WorkspaceShell } from './components/WorkspaceShell';
 import { ADMIN_EMAIL, auth, getOptionalAppCheckHeader } from './firebase';
 import { setAppCheckHeaderProvider, setTokenProvider, setUnauthorizedHandler } from './lib/api';
 import { ensureInitialDataBootstrapped } from './lib/firestoreStore';
 
+function readProposalTokenFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = /^\/proposal\/([a-zA-Z0-9_-]{32,64})\/?$/.exec(window.location.pathname);
+  if (pathMatch) return pathMatch[1];
+  const hashMatch = /^#\/proposal\/([a-zA-Z0-9_-]{32,64})\/?$/.exec(window.location.hash);
+  if (hashMatch) return hashMatch[1];
+  return null;
+}
+
 export default function App() {
+  const [proposalToken] = useState<string | null>(() => readProposalTokenFromLocation());
   const [darkMode, setDarkMode] = useState(true);
   const [viewMode, setViewMode] = useState<'public' | 'workspace'>('public');
   const [user, setUser] = useState<User | null>(null);
@@ -94,12 +105,20 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
+    if (proposalToken) {
+      root.classList.remove('dark');
+      return;
+    }
     if (darkMode) {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
     }
-  }, [darkMode]);
+  }, [darkMode, proposalToken]);
+
+  if (proposalToken) {
+    return <PublicProposalView shareToken={proposalToken} />;
+  }
 
   function openWorkspace() {
     setViewMode('workspace');

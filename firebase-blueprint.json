@@ -344,6 +344,62 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["bootstrapped", "seeded_at", "createdAt"]
+    },
+    "PublicProposal": {
+      "title": "PublicProposal",
+      "description": "Публічний знімок комерційної пропозиції або рахунку, доступний лише за секретним токеном",
+      "type": "object",
+      "properties": {
+        "invoice_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "lead_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "invoice_number": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "client_company": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "client_contact_name": { "type": "string", "maxLength": 120 },
+        "items": { "type": "array" },
+        "total_amount": { "type": "integer" },
+        "proposal_text": { "type": "string", "maxLength": 6000 },
+        "status": {
+          "type": "string",
+          "enum": ["Очікує оплати", "Оплачено", "Чернетка"]
+        },
+        "valid_until": { "type": "string", "maxLength": 40 },
+        "studio_name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "studio_tagline": { "type": "string", "maxLength": 200 },
+        "studio_website": { "type": "string", "maxLength": 240 },
+        "studio_phone": { "type": "string", "maxLength": 100 },
+        "studio_telegram": { "type": "string", "maxLength": 100 },
+        "studio_instagram": { "type": "string", "maxLength": 100 },
+        "studio_email": { "type": "string", "maxLength": 140 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "invoice_id",
+        "lead_id",
+        "invoice_number",
+        "title",
+        "client_company",
+        "client_contact_name",
+        "items",
+        "total_amount",
+        "proposal_text",
+        "status",
+        "valid_until",
+        "studio_name",
+        "studio_tagline",
+        "studio_website",
+        "studio_phone",
+        "studio_telegram",
+        "studio_instagram",
+        "studio_email",
+        "created_at",
+        "updated_at",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -390,6 +446,10 @@
     "/system/{docId}": {
       "schema": { "$ref": "#/entities/SystemBootstrap" },
       "description": "Системний маркер ініціалізації (лише адміністратор)"
+    },
+    "/public_proposals/{shareToken}": {
+      "schema": { "$ref": "#/entities/PublicProposal" },
+      "description": "Публічні КП та рахунки (читання лише за точним секретним токеном 32-64 символи; список і керування лише адміністратор)"
     }
   }
 }

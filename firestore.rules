@@ -11,6 +11,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidShareToken(token) {
+      return token is string && token.size() >= 32 && token.size() <= 64 && token.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -291,6 +295,46 @@ service cloud.firestore {
         && isValidString(data.seeded_at, 1, 40);
     }
 
+    function isValidPublicProposal(data) {
+      return data.keys().hasAll([
+          'invoice_id', 'lead_id', 'invoice_number', 'title',
+          'client_company', 'client_contact_name', 'items', 'total_amount',
+          'proposal_text', 'status', 'valid_until',
+          'studio_name', 'studio_tagline', 'studio_website', 'studio_phone',
+          'studio_telegram', 'studio_instagram', 'studio_email',
+          'created_at', 'updated_at', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'invoice_id', 'lead_id', 'invoice_number', 'title',
+          'client_company', 'client_contact_name', 'items', 'total_amount',
+          'proposal_text', 'status', 'valid_until',
+          'studio_name', 'studio_tagline', 'studio_website', 'studio_phone',
+          'studio_telegram', 'studio_instagram', 'studio_email',
+          'created_at', 'updated_at', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.invoice_id)
+        && isValidId(data.lead_id)
+        && isValidString(data.invoice_number, 1, 64)
+        && isValidString(data.title, 1, 180)
+        && isValidString(data.client_company, 1, 160)
+        && isValidString(data.client_contact_name, 0, 120)
+        && data.items is list && data.items.size() <= 20
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.total_amount is int && data.total_amount >= 1 && data.total_amount <= 100000000
+        && data.status in ['Чернетка', 'Очікує оплати', 'Оплачено']
+        && isValidString(data.proposal_text, 0, 6000)
+        && isValidString(data.valid_until, 0, 40)
+        && isValidString(data.studio_name, 1, 140)
+        && isValidString(data.studio_tagline, 0, 200)
+        && isValidString(data.studio_website, 0, 240)
+        && isValidString(data.studio_phone, 0, 100)
+        && isValidString(data.studio_telegram, 0, 100)
+        && isValidString(data.studio_instagram, 0, 100)
+        && isValidString(data.studio_email, 0, 140)
+        && isValidString(data.created_at, 1, 40)
+        && isValidString(data.updated_at, 1, 40);
+    }
+
     // --- Collection Rules ---
 
     // Connection check document
@@ -470,6 +514,28 @@ service cloud.firestore {
         && incoming().bootstrapped == true
         && incoming().createdAt == existing().createdAt;
       allow delete: if false;
+    }
+
+    // Capability-token public proposals & invoices (get by exact unguessable token; admin-only list/write)
+    match /public_proposals/{shareToken} {
+      allow get: if isValidShareToken(shareToken);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidShareToken(shareToken) && isValidPublicProposal(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/invoices/$(incoming().invoice_id));
+      allow update: if isAdmin() && isValidShareToken(shareToken) && isValidPublicProposal(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().invoice_id == existing().invoice_id
+        && incoming().lead_id == existing().lead_id
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'client_company', 'client_contact_name', 'items', 'total_amount',
+          'proposal_text', 'status', 'valid_until',
+          'studio_name', 'studio_tagline', 'studio_website', 'studio_phone',
+          'studio_telegram', 'studio_instagram', 'studio_email',
+          'updated_at', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidShareToken(shareToken);
     }
   }
 }

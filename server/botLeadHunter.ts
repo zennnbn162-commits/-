@@ -12,6 +12,7 @@ import {
 } from './demandMatcher.ts';
 import { httpRequest } from './httpClient.ts';
 import { resolveTelegramConfig, sendTelegramMessage } from './integrations.ts';
+import { logInfo, logWarn } from './logger.ts';
 import { searchOpenStreetMapBusinesses } from './osmSearch.ts';
 import { redactSecrets } from './security.ts';
 import { stateStore } from './stateStore.ts';
@@ -100,6 +101,55 @@ const DEFAULT_CONFIG: BotHunterConfig = {
 
 let cycleRunning = false;
 let pollingTelegram = false;
+let tgPollConsecutiveFailures = 0;
+let tgPollNextAllowedAt = 0;
+
+const TG_POLL_BASE_BACKOFF_MS = 30_000;
+const TG_POLL_MAX_BACKOFF_MS = 5 * 60_000;
+const TG_POLL_TIMEOUT_MS = 12_000;
+
+export function isTelegramPollDue(): boolean {
+  if (pollingTelegram) return false;
+  if (Date.now() < tgPollNextAllowedAt) return false;
+  const cfg = readConfig();
+  if (!cfg.listenTelegramCommands && !cfg.listenDemandChats) return false;
+  const tg = resolveTelegramConfig();
+  return Boolean(tg.token && tg.chatId);
+}
+
+function recordTelegramPollFailure(reason: string, minBackoffMs?: number): void {
+  tgPollConsecutiveFailures += 1;
+  const expBackoff = Math.min(
+    TG_POLL_MAX_BACKOFF_MS,
+    TG_POLL_BASE_BACKOFF_MS * Math.pow(2, Math.max(0, tgPollConsecutiveFailures - 1))
+  );
+  const backoffMs = Math.max(minBackoffMs || 0, expBackoff);
+  tgPollNextAllowedAt = Date.now() + backoffMs;
+
+  if (tgPollConsecutiveFailures === 1 || tgPollConsecutiveFailures % 5 === 0) {
+    logWarn(
+      'telegram.poll_updates',
+      `Telegram polling тимчасово відкладено на ${Math.round(backoffMs / 1000)}с (спроба ${tgPollConsecutiveFailures}): ${redactSecrets(reason)}`,
+      { host: 'api.telegram.org' }
+    );
+  }
+}
+
+function recordTelegramPollSuccess(): void {
+  if (tgPollConsecutiveFailures > 0) {
+    logInfo(
+      'telegram.poll_updates',
+      `Зв’язок з Telegram Bot API відновлено після ${tgPollConsecutiveFailures} невдалих спроб.`
+    );
+  }
+  tgPollConsecutiveFailures = 0;
+  tgPollNextAllowedAt = 0;
+}
+
+export function resetTelegramPollBackoffForTests(): void {
+  tgPollConsecutiveFailures = 0;
+  tgPollNextAllowedAt = 0;
+}
 
 export function formatGeminiError(err: unknown): string {
   const rawMsg =
@@ -114,6 +164,13 @@ export function formatGeminiError(err: unknown): string {
   }
   if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429')) {
     return 'Перевищено квоту Gemini API (429 RESOURCE_EXHAUSTED). Безкоштовний тариф має обмежені ліміти — перевірте їх на https://ai.dev/rate-limit або підключіть ключ із білінгом у Settings > Secrets.';
+  }
+  if (
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('503')
+  ) {
+    return 'Сервіс Gemini API тимчасово перевантажений (503). Спробуйте повторити запит через кілька секунд.';
   }
   return redactSecrets(rawMsg);
 }
@@ -435,6 +492,7 @@ export interface TelegramBotDiagnostics {
 }
 
 let cachedTgDiag: { at: number; data: TelegramBotDiagnostics } | null = null;
+let cachedTgDiagFailedAt = 0;
 
 export async function getTelegramBotDiagnostics(forceRefresh = false): Promise<TelegramBotDiagnostics | null> {
   const tg = resolveTelegramConfig();
@@ -443,18 +501,23 @@ export async function getTelegramBotDiagnostics(forceRefresh = false): Promise<T
   if (!forceRefresh && cachedTgDiag && Date.now() - cachedTgDiag.at < 45_000) {
     return cachedTgDiag.data;
   }
+  if (!forceRefresh && cachedTgDiagFailedAt > 0 && Date.now() - cachedTgDiagFailedAt < 60_000) {
+    return null;
+  }
 
   try {
     const [meRes, whRes] = await Promise.all([
       httpRequest(`https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getMe`, {
-        timeoutMs: 5000,
+        timeoutMs: 6000,
         allowedHosts: ['api.telegram.org'],
         operation: 'telegram.getMe',
+        suppressErrorLog: true,
       }),
       httpRequest(`https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getWebhookInfo`, {
-        timeoutMs: 5000,
+        timeoutMs: 6000,
         allowedHosts: ['api.telegram.org'],
         operation: 'telegram.getWebhookInfo',
+        suppressErrorLog: true,
       }),
     ]);
 
@@ -482,8 +545,10 @@ export async function getTelegramBotDiagnostics(forceRefresh = false): Promise<T
       webhookUrl,
     };
     cachedTgDiag = { at: Date.now(), data: diag };
+    cachedTgDiagFailedAt = 0;
     return diag;
   } catch {
+    cachedTgDiagFailedAt = Date.now();
     return null;
   }
 }
@@ -1058,6 +1123,7 @@ function captureDemandFromTelegramMessage(
 
 export async function pollTelegramBotCommands(): Promise<void> {
   if (pollingTelegram) return;
+  if (Date.now() < tgPollNextAllowedAt) return;
   const cfg = readConfig();
   if (!cfg.listenTelegramCommands && !cfg.listenDemandChats) return;
 
@@ -1072,12 +1138,20 @@ export async function pollTelegramBotCommands(): Promise<void> {
       `https://api.telegram.org/bot${encodeURIComponent(tg.token)}/getUpdates?limit=25&timeout=0${offsetParam}`,
       {
         method: 'GET',
-        timeoutMs: 8000,
+        timeoutMs: TG_POLL_TIMEOUT_MS,
         allowedHosts: ['api.telegram.org'],
         operation: 'telegram.poll_updates',
+        suppressErrorLog: true,
       }
     );
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 404 || res.status === 409) {
+        recordTelegramPollFailure(`HTTP ${res.status}`, TG_POLL_MAX_BACKOFF_MS);
+      } else {
+        recordTelegramPollFailure(`HTTP ${res.status}`);
+      }
+      return;
+    }
     const data = (await res.json()) as {
       ok?: boolean;
       result?: Array<{
@@ -1086,6 +1160,7 @@ export async function pollTelegramBotCommands(): Promise<void> {
         channel_post?: TelegramUpdateIncoming;
       }>;
     };
+    recordTelegramPollSuccess();
     if (!data.ok || !Array.isArray(data.result) || data.result.length === 0) return;
 
     let maxUpdateId = storedOffset - 1;
@@ -1188,8 +1263,8 @@ export async function pollTelegramBotCommands(): Promise<void> {
     if (maxUpdateId >= storedOffset) {
       setSetting(TG_OFFSET_KEY, String(maxUpdateId + 1));
     }
-  } catch {
-    // Non-fatal background polling error
+  } catch (err) {
+    recordTelegramPollFailure(err instanceof Error ? err.message : String(err));
   } finally {
     pollingTelegram = false;
   }

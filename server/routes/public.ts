@@ -14,13 +14,17 @@ import {
 import { sendTelegramMessage } from '../integrations.ts';
 import { getCorrelationId, logWarn } from '../logger.ts';
 import {
+  recordPublicProposalEvent,
+  SHARE_TOKEN_REGEX,
+} from '../proposalsAndReminders.ts';
+import {
   getSecurityReadiness,
   normalizeClientIp,
   verifyOptionalAppCheck,
   type AppCheckVerifierLike,
 } from '../security.ts';
 import { nowIso, stateStore } from '../stateStore.ts';
-import { getRequestHostOrigin, isPlausibleContactInfo } from './utils.ts';
+import { getRequestHostOrigin, isPlausibleContactInfo, sanitizeText } from './utils.ts';
 
 export interface PublicRouterOptions {
   appCheckVerifier?: AppCheckVerifierLike;
@@ -318,6 +322,55 @@ export function createPublicRouter(options: PublicRouterOptions = {}): Router {
       res.json(responsePayload);
     }
   );
+
+  router.post('/api/public/proposals/:token/event', async (req: Request, res: Response) => {
+    const token = sanitizeText(req.params.token, 80);
+    if (!SHARE_TOKEN_REGEX.test(token)) {
+      res.status(400).json({ error: 'Некоректний токен пропозиції.', code: 'INVALID_TOKEN' });
+      return;
+    }
+
+    const eventRaw = sanitizeText(req.body?.event, 20);
+    if (eventRaw !== 'viewed' && eventRaw !== 'accepted') {
+      res.status(400).json({ error: 'Невідома подія пропозиції.', code: 'INVALID_EVENT' });
+      return;
+    }
+
+    const clientIp = normalizeClientIp(req);
+    const rl = await stateStore.consumeRateLimitAsync(
+      `prop_evt:${clientIp}:${token.slice(0, 12)}`,
+      eventRaw === 'accepted' ? 5 : 15,
+      600_000
+    );
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({
+        error: 'Забагато запитів. Спробуйте за кілька хвилин.',
+        code: 'RATE_LIMIT_EXCEEDED',
+      });
+      return;
+    }
+
+    const outcome = await recordPublicProposalEvent({
+      token,
+      event: eventRaw,
+      invoiceId: sanitizeText(req.body?.invoiceId, 128),
+      invoiceNumber: sanitizeText(req.body?.invoiceNumber, 64),
+      clientCompany: sanitizeText(req.body?.clientCompany, 160),
+      totalAmount: Number(req.body?.totalAmount) || 0,
+      acceptedByName: sanitizeText(req.body?.acceptedByName, 120),
+      acceptedContact: sanitizeText(req.body?.acceptedContact, 180),
+      acceptedComment: sanitizeText(req.body?.acceptedComment, 600),
+    });
+
+    res.json({
+      ok: outcome.ok,
+      accepted: outcome.state.accepted,
+      acceptedAt: outcome.state.acceptedAt,
+      viewedCount: outcome.state.viewedCount,
+      telegramSent: outcome.telegramSent,
+    });
+  });
 
   return router;
 }

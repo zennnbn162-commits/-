@@ -6,13 +6,15 @@ import {
   runCombinedProspectSearch,
 } from '../botLeadHunter.ts';
 import { getCorrelationId, logError, logInfo, runWithCorrelation } from '../logger.ts';
+import { isDailyReminderDue, sendDailyReminderDigest } from '../proposalsAndReminders.ts';
 import { stateStore } from '../stateStore.ts';
 
 export type WorkerJobType =
   | 'telegram.poll'
   | 'hunter.scan'
   | 'prospects.search'
-  | 'billboard.publish';
+  | 'billboard.publish'
+  | 'reminders.daily';
 
 export interface WorkerJobRecord {
   id: string;
@@ -110,7 +112,9 @@ async function executeJob(
             ? 'bot-hunter:cycle'
             : job.type === 'billboard.publish'
               ? 'billboard:cycle'
-              : `prospects:${job.id}`;
+              : job.type === 'reminders.daily'
+                ? 'reminders:daily'
+                : `prospects:${job.id}`;
 
       const lockToken = await stateStore.acquireLock(lockKey, 90_000);
       if (!lockToken) {
@@ -147,6 +151,12 @@ async function executeJob(
             result = { skipped: true, reason: 'not_due' };
           } else {
             result = await runBillboardCycle(trigger);
+          }
+        } else if (job.type === 'reminders.daily') {
+          if (!isDailyReminderDue()) {
+            result = { skipped: true, reason: 'not_due' };
+          } else {
+            result = await sendDailyReminderDigest('schedule');
           }
         }
 

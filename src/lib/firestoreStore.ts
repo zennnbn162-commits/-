@@ -25,6 +25,7 @@ import {
   INITIAL_BOTCRAFT_BOTS,
   INITIAL_CAMPAIGN_LEADS,
 } from './defaultServices';
+import type { StudioBrandCard } from './studioBrandCard';
 import {
   LEAD_STATUSES,
   type AdCampaign,
@@ -33,14 +34,17 @@ import {
   type BotCraftBot,
   type CascadeDeleteLeadResponse,
   type ContentItem,
+  type DailyReminderSummary,
   type DashboardData,
   type IntegrationsStatus,
   type IoTMobileProject,
   type InvoiceItem,
   type LeadInteraction,
   type LeadItem,
+  type LeadReminderSnapshotItem,
   type LeadStatus,
   type LeadWorkflowResponse,
+  type PublicProposalItem,
   type SafeDeleteInvoiceResponse,
   type ServiceItem,
 } from '../types';
@@ -882,6 +886,24 @@ export async function payInvoice(invoiceId: string, token?: string | null): Prom
     handleFirestoreError(error, OperationType.UPDATE, `invoices/${invoiceId}`);
   }
 
+  // Keep any published public proposal snapshot aligned with paid status
+  try {
+    const pubSnap = await getDocs(
+      query(collection(db, 'public_proposals'), where('invoice_id', '==', invoiceId), limit(5))
+    );
+    await Promise.all(
+      pubSnap.docs.map((d) =>
+        updateDoc(d.ref, {
+          status: 'Оплачено',
+          updated_at: paidAt,
+          updatedAt: serverTimestamp(),
+        })
+      )
+    );
+  } catch {
+    // Non-blocking sync for optional public link
+  }
+
   await triggerFirestoreAutomation(
     'invoice.paid',
     {
@@ -905,6 +927,222 @@ export async function deleteInvoice(
       token,
     }
   );
+}
+
+// --- Public Proposal Capability Links & PDF Snapshots ---
+
+export const SHARE_TOKEN_CLIENT_REGEX = /^[a-zA-Z0-9_-]{32,64}$/;
+
+export function generateShareToken(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function buildPublicProposalUrl(shareToken: string): string {
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return `/proposal/${encodeURIComponent(shareToken)}`;
+  }
+  return `${window.location.origin}/proposal/${encodeURIComponent(shareToken)}`;
+}
+
+function normalizeProposalStatus(
+  status: string
+): 'Чернетка' | 'Очікує оплати' | 'Оплачено' {
+  if (status === 'Оплачено') return 'Оплачено';
+  if (status === 'Чернетка') return 'Чернетка';
+  return 'Очікує оплати';
+}
+
+export async function fetchAdminPublicProposals(): Promise<PublicProposalItem[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'public_proposals'), orderBy('updated_at', 'desc'), limit(200))
+    );
+    return snap.docs.map((d) => ({
+      shareToken: d.id,
+      ...(d.data() as Omit<PublicProposalItem, 'shareToken'>),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'public_proposals');
+  }
+}
+
+export async function fetchPublicProposalByToken(
+  token: string
+): Promise<PublicProposalItem | null> {
+  const cleanToken = (token || '').trim();
+  if (!SHARE_TOKEN_CLIENT_REGEX.test(cleanToken)) {
+    return null;
+  }
+  try {
+    const snap = await getDoc(doc(db, 'public_proposals', cleanToken));
+    if (!snap.exists()) return null;
+    return {
+      shareToken: snap.id,
+      ...(snap.data() as Omit<PublicProposalItem, 'shareToken'>),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function publishPublicProposal(input: {
+  invoice: InvoiceItem;
+  lead: LeadItem;
+  brand: StudioBrandCard;
+  existingToken?: string;
+  validDays?: number;
+}): Promise<PublicProposalItem> {
+  const { invoice, lead, brand } = input;
+  const now = nowIso();
+  const validDays = Math.min(90, Math.max(1, Math.round(input.validDays ?? 14)));
+  const validUntilDate = new Date(Date.now() + validDays * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+
+  const shareToken =
+    input.existingToken && SHARE_TOKEN_CLIENT_REGEX.test(input.existingToken)
+      ? input.existingToken
+      : generateShareToken();
+
+  const items =
+    Array.isArray(invoice.items) && invoice.items.length > 0
+      ? invoice.items.slice(0, 20).map((it) => ({
+          name: clip(it.name, 200) || clip(invoice.title, 180) || 'Послуга',
+          amount: Math.max(0, toInt(it.amount, 0)),
+        }))
+      : [{ name: clip(invoice.title, 180) || 'Цифрове рішення NEXORA', amount: Math.max(1, toInt(invoice.total_amount, 1)) }];
+
+  const totalAmount = Math.max(1, toInt(invoice.total_amount, 1));
+  const status = normalizeProposalStatus(invoice.status);
+  const mutableFields = {
+    title: clip(invoice.title, 180) || `Комерційна пропозиція ${invoice.invoice_number}`,
+    client_company: clip(invoice.company_name || lead.company_name, 160) || 'Клієнт',
+    client_contact_name: clip(lead.contact_name, 120),
+    items,
+    total_amount: totalAmount,
+    proposal_text: clip(invoice.ai_proposal_text || lead.ai_analysis || '', 6000),
+    status,
+    valid_until: validUntilDate,
+    studio_name: clip(brand.companyName, 140) || 'NEXORA DIGITAL LAB',
+    studio_tagline: clip(brand.tagline, 200),
+    studio_website: clip(brand.websiteUrl, 240),
+    studio_phone: clip(brand.phones, 100),
+    studio_telegram: clip(brand.telegram, 100),
+    studio_instagram: clip(brand.instagram, 100),
+    studio_email: clip(brand.email, 140),
+    updated_at: now,
+  };
+
+  const ref = doc(db, 'public_proposals', shareToken);
+  const isUpdate = Boolean(input.existingToken && SHARE_TOKEN_CLIENT_REGEX.test(input.existingToken));
+
+  try {
+    if (isUpdate) {
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        await updateDoc(ref, {
+          ...mutableFields,
+          updatedAt: serverTimestamp(),
+        });
+        const prev = existingSnap.data() as Omit<PublicProposalItem, 'shareToken'>;
+        return {
+          ...prev,
+          ...mutableFields,
+          shareToken,
+        };
+      }
+    }
+
+    const createData = {
+      invoice_id: clip(invoice.id, 128),
+      lead_id: clip(invoice.lead_id || lead.id, 128),
+      invoice_number: clip(invoice.invoice_number, 64),
+      ...mutableFields,
+      created_at: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(ref, createData);
+    return {
+      shareToken,
+      invoice_id: createData.invoice_id,
+      lead_id: createData.lead_id,
+      invoice_number: createData.invoice_number,
+      ...mutableFields,
+      created_at: now,
+    };
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      isUpdate ? OperationType.UPDATE : OperationType.CREATE,
+      `public_proposals/${shareToken}`
+    );
+  }
+}
+
+export async function revokePublicProposal(
+  shareToken: string,
+  authToken?: string | null
+): Promise<void> {
+  if (!SHARE_TOKEN_CLIENT_REGEX.test(shareToken)) {
+    throw new Error('Некоректний токен публічного посилання.');
+  }
+  try {
+    await deleteDoc(doc(db, 'public_proposals', shareToken));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `public_proposals/${shareToken}`);
+  }
+  try {
+    await apiRequest(`/api/crm/proposals/events/${encodeURIComponent(shareToken)}`, {
+      method: 'DELETE',
+      token: authToken || undefined,
+    });
+  } catch {
+    // Non-blocking cleanup of server-side view/accept log
+  }
+}
+
+export function buildLeadReminderSnapshot(leads: LeadItem[]): LeadReminderSnapshotItem[] {
+  return leads
+    .filter((l) => l.status !== 'Оплата')
+    .slice(0, 300)
+    .map((l) => ({
+      id: l.id,
+      companyName: l.company_name,
+      contactInfo: l.contact_info,
+      status: l.status,
+      potentialAmount: toInt(l.potential_amount, 0),
+      nextAction: clip(l.next_action, 250),
+      reminderAt: clip(l.reminder_at, 20),
+      updatedAt: l.updated_at || l.created_at || '',
+    }));
+}
+
+export async function syncLeadRemindersToServer(
+  leads: LeadItem[],
+  authToken: string
+): Promise<DailyReminderSummary | null> {
+  try {
+    const res = await apiRequest<{ ok: boolean; summary: DailyReminderSummary }>(
+      '/api/crm/reminders/sync',
+      {
+        method: 'POST',
+        token: authToken,
+        body: { leads: buildLeadReminderSnapshot(leads) },
+      }
+    );
+    return res.summary || null;
+  } catch {
+    return null;
+  }
 }
 
 // --- BotCraft ---

@@ -1,25 +1,47 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Copy, ExternalLink, FileText, Plus, Search, Trash2, X } from 'lucide-react';
-import { formatDateTime, formatUah } from '../../lib/api';
+import {
+  Bell,
+  Copy,
+  ExternalLink,
+  Eye,
+  FileText,
+  Link2,
+  Plus,
+  Search,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { apiRequest, formatDateTime, formatUah } from '../../lib/api';
 import { buildContactSendLinks } from '../../lib/contactLinks';
 import { appendStudioSignature, loadStudioBrandCard } from '../../lib/studioBrandCard';
 import {
   addLeadInteraction,
+  buildLeadReminderSnapshot,
+  buildPublicProposalUrl,
   createInvoice,
   createLead,
   deleteInvoice,
   deleteLead,
+  fetchAdminPublicProposals,
   fetchInvoices,
   fetchLeads,
   payInvoice,
+  publishPublicProposal,
+  revokePublicProposal,
+  syncLeadRemindersToServer,
   updateLead,
 } from '../../lib/firestoreStore';
+import { PublicProposalView } from '../PublicProposalView';
 import {
   BUSINESS_CATEGORIES,
   LEAD_STATUSES,
+  type DailyReminderSummary,
   type InvoiceItem,
   type LeadItem,
   type LeadStatus,
+  type ProposalActivityState,
+  type PublicProposalItem,
 } from '../../types';
 
 interface CrmViewProps {
@@ -57,17 +79,58 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   const [crmNotice, setCrmNotice] = useState<string | null>(null);
   const [workflowNotice, setWorkflowNotice] = useState<string | null>(null);
 
+  const [publicProposals, setPublicProposals] = useState<PublicProposalItem[]>([]);
+  const [proposalEvents, setProposalEvents] = useState<Record<string, ProposalActivityState>>({});
+  const [busyProposalInvId, setBusyProposalInvId] = useState<string | null>(null);
+  const [copiedLinkInvId, setCopiedLinkInvId] = useState<string | null>(null);
+  const [previewProposalToken, setPreviewProposalToken] = useState<string | null>(null);
+
+  const [reminderSummary, setReminderSummary] = useState<DailyReminderSummary | null>(null);
+  const [reminderEnabled, setReminderEnabled] = useState(true);
+  const [reminderTime, setReminderTime] = useState('09:00');
+  const [reminderStaleDays, setReminderStaleDays] = useState('3');
+  const [reminderIncludeStale, setReminderIncludeStale] = useState(true);
+  const [reminderBusy, setReminderBusy] = useState(false);
+
+  function applyReminderSummary(summary: DailyReminderSummary | null) {
+    if (!summary) return;
+    setReminderSummary(summary);
+    setReminderEnabled(summary.config.enabled);
+    setReminderTime(summary.config.sendTimeKyiv || '09:00');
+    setReminderIncludeStale(summary.config.includeStaleProposals);
+    setReminderStaleDays(String(summary.config.staleProposalDays || 3));
+  }
+
   async function loadData() {
     setLoading(true);
     setError(null);
     try {
-      const [leadsList, invoicesList] = await Promise.all([fetchLeads(), fetchInvoices()]);
+      const [leadsList, invoicesList, proposalsList, eventsRes] = await Promise.all([
+        fetchLeads(),
+        fetchInvoices(),
+        fetchAdminPublicProposals().catch(() => [] as PublicProposalItem[]),
+        apiRequest<{ events?: ProposalActivityState[] }>('/api/crm/proposals/events', {
+          token,
+        }).catch(() => ({ events: [] as ProposalActivityState[] })),
+      ]);
       setLeads(leadsList);
       setInvoices(invoicesList);
+      setPublicProposals(proposalsList);
+
+      const eventsMap: Record<string, ProposalActivityState> = {};
+      for (const evt of eventsRes.events || []) {
+        if (evt?.token) eventsMap[evt.token] = evt;
+      }
+      setProposalEvents(eventsMap);
+
       if (selectedLead) {
         const updated = leadsList.find((l) => l.id === selectedLead.id) || null;
         setSelectedLead(updated);
       }
+
+      syncLeadRemindersToServer(leadsList, token).then((synced) => {
+        if (synced) applyReminderSummary(synced);
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не вдалося завантажити CRM.');
     } finally {
@@ -77,6 +140,11 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
 
   useEffect(() => {
     loadData();
+    apiRequest<DailyReminderSummary>('/api/crm/reminders', { token })
+      .then((summary) => applyReminderSummary(summary))
+      .catch(() => {
+        // Non-blocking initial summary fetch
+      });
   }, [token]);
 
   async function handleCreateLead(e: FormEvent) {
@@ -216,6 +284,106 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
     }
   }
 
+  async function handlePublishProposalLink(inv: InvoiceItem) {
+    if (!selectedLead) return;
+    setBusyProposalInvId(inv.id);
+    setError(null);
+    try {
+      const existing = publicProposals.find((p) => p.invoice_id === inv.id);
+      const brand = loadStudioBrandCard();
+      const published = await publishPublicProposal({
+        invoice: inv,
+        lead: selectedLead,
+        brand,
+        existingToken: existing?.shareToken,
+      });
+      const shareUrl = buildPublicProposalUrl(published.shareToken);
+      setPublicProposals((prev) => {
+        const next = prev.filter((p) => p.invoice_id !== inv.id);
+        return [published, ...next];
+      });
+      await navigator.clipboard.writeText(shareUrl).catch(() => {});
+      setCopiedLinkInvId(inv.id);
+      setTimeout(() => setCopiedLinkInvId((curr) => (curr === inv.id ? null : curr)), 2200);
+      setWorkflowNotice(
+        existing
+          ? `Публічну сторінку ${inv.invoice_number} оновлено. Посилання скопійовано.`
+          : `Створено публічне посилання для ${inv.invoice_number} і скопійовано в буфер.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося створити публічне посилання.');
+    } finally {
+      setBusyProposalInvId(null);
+    }
+  }
+
+  async function handleRevokeProposalLink(shareToken: string, invoiceNumber: string) {
+    setError(null);
+    try {
+      await revokePublicProposal(shareToken, token);
+      setPublicProposals((prev) => prev.filter((p) => p.shareToken !== shareToken));
+      setProposalEvents((prev) => {
+        const copy = { ...prev };
+        delete copy[shareToken];
+        return copy;
+      });
+      setWorkflowNotice(`Публічне посилання для ${invoiceNumber} відкликано.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося відкликати посилання.');
+    }
+  }
+
+  async function handleSaveReminderConfig() {
+    setReminderBusy(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; summary: DailyReminderSummary }>(
+        '/api/crm/reminders/config',
+        {
+          method: 'POST',
+          token,
+          body: {
+            enabled: reminderEnabled,
+            sendTimeKyiv: reminderTime,
+            includeStaleProposals: reminderIncludeStale,
+            staleProposalDays: Math.min(30, Math.max(1, Number(reminderStaleDays) || 3)),
+          },
+        }
+      );
+      applyReminderSummary(res.summary);
+      setWorkflowNotice(
+        reminderEnabled
+          ? `Щоденні Telegram-нагадування збережено (${reminderTime} за Києвом).`
+          : 'Щоденні Telegram-нагадування вимкнено.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося зберегти налаштування нагадувань.');
+    } finally {
+      setReminderBusy(false);
+    }
+  }
+
+  async function handleSendReminderNow() {
+    setReminderBusy(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; sent: boolean; summary: DailyReminderSummary }>(
+        '/api/crm/reminders/send-now',
+        {
+          method: 'POST',
+          token,
+          body: { leads: buildLeadReminderSnapshot(leads) },
+        }
+      );
+      applyReminderSummary(res.summary);
+      setWorkflowNotice('Зведення по лідах надіслано в Telegram.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не вдалося надіслати Telegram-звіт.');
+    } finally {
+      setReminderBusy(false);
+    }
+  }
+
   const filteredLeads = leads.filter((l) => {
     const matchStatus = statusFilter === 'Усі' || l.status === statusFilter;
     const q = searchQ.trim().toLowerCase();
@@ -230,6 +398,18 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
   const selectedLeadInvoices = selectedLead
     ? invoices.filter((inv) => inv.lead_id === selectedLead.id)
     : [];
+
+  if (previewProposalToken) {
+    return (
+      <div className="-m-4 sm:-m-6 lg:-m-8 print:m-0">
+        <PublicProposalView
+          shareToken={previewProposalToken}
+          isPreview
+          onClosePreview={() => setPreviewProposalToken(null)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -270,6 +450,112 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
           </button>
         </div>
       )}
+
+      {/* Daily Telegram Lead Reminders Bar */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <Bell className="w-4 h-4 text-cyan-500" />
+              Щоденні Telegram-нагадування по лідах
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {reminderSummary ? (
+                <>
+                  Прострочено:{' '}
+                  <span
+                    className={
+                      reminderSummary.overdueCount > 0
+                        ? 'font-semibold text-red-600 dark:text-red-400'
+                        : 'font-semibold text-slate-700 dark:text-slate-200'
+                    }
+                  >
+                    {reminderSummary.overdueCount}
+                  </span>{' '}
+                  · На сьогодні:{' '}
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {reminderSummary.todayCount}
+                  </span>{' '}
+                  · КП без відповіді {reminderStaleDays}+ дн.:{' '}
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {reminderSummary.staleProposalsCount}
+                  </span>
+                  {reminderSummary.config.lastSentAt
+                    ? ` · Останнє: ${formatDateTime(reminderSummary.config.lastSentAt)}`
+                    : ' · Ще не надсилалося'}
+                </>
+              ) : (
+                'Автоматичне ранкове зведення за київським часом (Europe/Kyiv)'
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={reminderEnabled}
+                onChange={(e) => setReminderEnabled(e.target.checked)}
+                className="accent-cyan-600"
+              />
+              Увімкнено
+            </label>
+
+            <input
+              type="time"
+              value={reminderTime}
+              onChange={(e) => setReminderTime(e.target.value)}
+              aria-label="Час відправки (Київ)"
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] font-mono tabular-nums text-xs text-slate-900 dark:text-white"
+            />
+
+            <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={reminderIncludeStale}
+                onChange={(e) => setReminderIncludeStale(e.target.checked)}
+                className="accent-cyan-600"
+              />
+              КП без відповіді від
+            </label>
+
+            <input
+              type="number"
+              min={1}
+              max={30}
+              value={reminderStaleDays}
+              onChange={(e) => setReminderStaleDays(e.target.value)}
+              className="w-14 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060A14] font-mono tabular-nums text-xs text-slate-900 dark:text-white text-center"
+              aria-label="Кількість днів без відповіді"
+            />
+            <span className="text-slate-500 dark:text-slate-400">дн.</span>
+
+            <button
+              type="button"
+              disabled={reminderBusy}
+              onClick={handleSaveReminderConfig}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-cyan-500 disabled:opacity-50 cursor-pointer"
+            >
+              Зберегти
+            </button>
+
+            <button
+              type="button"
+              disabled={reminderBusy}
+              onClick={handleSendReminderNow}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              Надіслати зараз
+            </button>
+          </div>
+        </div>
+        {reminderSummary?.config.lastStatus && (
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800 pt-2">
+            Статус розсилки ({reminderSummary.nowTimeKyiv} Київ): {reminderSummary.config.lastStatus}
+          </div>
+        )}
+      </section>
 
       {/* Filter Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -639,9 +925,19 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
               {selectedLeadInvoices.length > 0 && (
                 <div className="space-y-2">
                   {selectedLeadInvoices.map((inv) => {
-                    const proposalText = (inv.ai_proposal_text || '').trim()
+                    const linkedProposal = publicProposals.find((p) => p.invoice_id === inv.id);
+                    const proposalUrl = linkedProposal
+                      ? buildPublicProposalUrl(linkedProposal.shareToken)
+                      : '';
+                    const proposalEvent = linkedProposal
+                      ? proposalEvents[linkedProposal.shareToken]
+                      : undefined;
+                    const baseProposalText = (inv.ai_proposal_text || '').trim()
                       ? inv.ai_proposal_text.trim()
                       : `Добрий день! Надсилаємо пропозицію від NEXORA DIGITAL LAB:\n${inv.title}\nНомер: ${inv.invoice_number}\nОрієнтовна сума: ${formatUah(inv.total_amount)}`;
+                    const proposalText = proposalUrl
+                      ? `${baseProposalText}\n\nПереглянути пропозицію / PDF:\n${proposalUrl}`
+                      : baseProposalText;
                     const { tgHref, waHref, viberHref, mailHref, igHref, fbHref, portalHref, portalLabel } =
                       buildContactSendLinks(
                         selectedLead.contact_info,
@@ -690,6 +986,86 @@ export function CrmView({ token, onOpenAiAgentForLead }: CrmViewProps) {
                             )}
                           </div>
                         </div>
+
+                        {/* Public Proposal / PDF Share Controls */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyProposalInvId === inv.id}
+                              onClick={() => handlePublishProposalLink(inv)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 font-semibold hover:bg-cyan-500/20 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              {busyProposalInvId === inv.id
+                                ? 'Публікація...'
+                                : copiedLinkInvId === inv.id
+                                  ? 'Посилання скопійовано'
+                                  : linkedProposal
+                                    ? 'Оновити посилання'
+                                    : 'Посилання / PDF'}
+                            </button>
+
+                            {linkedProposal && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewProposalToken(linkedProposal.shareToken)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold hover:border-cyan-500 cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  Перегляд / PDF
+                                </button>
+                                <a
+                                  href={proposalUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-medium hover:border-cyan-500"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  Відкрити
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRevokeProposalLink(
+                                      linkedProposal.shareToken,
+                                      inv.invoice_number
+                                    )
+                                  }
+                                  className="px-2 py-1 text-red-600 dark:text-red-400 hover:underline font-medium cursor-pointer"
+                                >
+                                  Відкликати
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          {linkedProposal && (
+                            <div className="text-slate-500 dark:text-slate-400 tabular-nums">
+                              {proposalEvent?.accepted ? (
+                                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                  Підтверджено клієнтом ({formatDateTime(proposalEvent.acceptedAt)})
+                                  {proposalEvent.acceptedByName
+                                    ? ` · ${proposalEvent.acceptedByName}`
+                                    : ''}
+                                </span>
+                              ) : proposalEvent && proposalEvent.viewedCount > 0 ? (
+                                <span>
+                                  Переглянуто: {proposalEvent.viewedCount} · Останній:{' '}
+                                  {formatDateTime(proposalEvent.lastViewedAt)}
+                                </span>
+                              ) : (
+                                <span>Публічне посилання активне · ще не відкрито</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        {proposalEvent?.accepted && proposalEvent.acceptedComment && (
+                          <div className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 px-2.5 py-1.5 rounded">
+                            Коментар клієнта: {proposalEvent.acceptedComment}
+                          </div>
+                        )}
 
                         <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800">
                           <button

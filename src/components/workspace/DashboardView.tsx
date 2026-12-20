@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Bell, RefreshCw } from 'lucide-react';
 import { apiRequest, formatDateTime, formatUah } from '../../lib/api';
 import { fetchDashboardData } from '../../lib/firestoreStore';
-import type { DashboardData, IntegrationsStatus } from '../../types';
+import type { DailyReminderSummary, DashboardData, IntegrationsStatus } from '../../types';
 
 interface DashboardViewProps {
   token: string;
@@ -27,6 +27,7 @@ const FALLBACK_INTEGRATIONS: IntegrationsStatus = {
 
 export function DashboardView({ token, onNavigateTab }: DashboardViewProps) {
   const [data, setData] = useState<DashboardData | null>(null);
+  const [reminders, setReminders] = useState<DailyReminderSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -34,9 +35,13 @@ export function DashboardView({ token, onNavigateTab }: DashboardViewProps) {
     setLoading(true);
     setError(null);
     try {
-      const integrations = await apiRequest<IntegrationsStatus>('/api/integrations', { token }).catch(
-        () => FALLBACK_INTEGRATIONS
-      );
+      const [integrations, reminderSummary] = await Promise.all([
+        apiRequest<IntegrationsStatus>('/api/integrations', { token }).catch(
+          () => FALLBACK_INTEGRATIONS
+        ),
+        apiRequest<DailyReminderSummary>('/api/crm/reminders', { token }).catch(() => null),
+      ]);
+      if (reminderSummary) setReminders(reminderSummary);
       const res = await fetchDashboardData(integrations);
       setData(res);
     } catch (err) {
@@ -163,6 +168,49 @@ export function DashboardView({ token, onNavigateTab }: DashboardViewProps) {
           </div>
         </div>
       </div>
+
+      {/* Daily Follow-up Reminders Strip */}
+      {reminders && (
+        <div className="px-5 py-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1322] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+            <Bell className="w-4 h-4 text-cyan-500 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="tabular-nums">
+              <span className="font-semibold text-slate-900 dark:text-white">
+                Щоденні нагадування по лідах:
+              </span>{' '}
+              Прострочено:{' '}
+              <span
+                className={
+                  reminders.overdueCount > 0
+                    ? 'font-bold text-red-600 dark:text-red-400'
+                    : 'font-semibold text-slate-900 dark:text-white'
+                }
+              >
+                {reminders.overdueCount}
+              </span>{' '}
+              · На сьогодні:{' '}
+              <span className="font-semibold text-slate-900 dark:text-white">
+                {reminders.todayCount}
+              </span>{' '}
+              · КП без відповіді:{' '}
+              <span className="font-semibold text-slate-900 dark:text-white">
+                {reminders.staleProposalsCount}
+              </span>
+              {reminders.config.enabled
+                ? ` · Telegram щодня о ${reminders.config.sendTimeKyiv} (Київ)`
+                : ' · Авторозсилка вимкнена'}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigateTab('crm')}
+            className="text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline whitespace-nowrap self-start sm:self-auto cursor-pointer"
+          >
+            Налаштувати в CRM
+          </button>
+        </div>
+      )}
 
       {/* Funnel & Integrations */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

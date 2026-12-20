@@ -10,6 +10,7 @@ export interface OutboundHttpOptions extends RequestInit {
   dnsLookup?: DnsLookupFn;
   fetchImpl?: typeof fetch;
   operation?: string;
+  suppressErrorLog?: boolean;
 }
 
 function isAllowedHost(
@@ -54,6 +55,7 @@ export async function httpRequest(
     dnsLookup,
     fetchImpl,
     operation = 'outbound.http',
+    suppressErrorLog = false,
     ...requestInit
   } = options;
 
@@ -66,11 +68,13 @@ export async function httpRequest(
       fetchImpl: fetchImpl || globalThis.fetch,
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logWarn(operation, `Outbound HTTP request failed: ${redactSensitiveText(msg)}`, {
-      host: parsed.hostname,
-      correlationId: getCorrelationId(),
-    });
+    if (!suppressErrorLog) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logWarn(operation, `Outbound HTTP request failed: ${redactSensitiveText(msg)}`, {
+        host: parsed.hostname,
+        correlationId: getCorrelationId(),
+      });
+    }
     throw err;
   }
 }

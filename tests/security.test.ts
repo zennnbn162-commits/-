@@ -1891,3 +1891,186 @@ test('Stage 3 & 4: Unified httpClient allowlist, distributed locks, worker jobQu
     assert.ok(spec.paths[requiredPath], `Missing OpenAPI path: ${requiredPath}`);
   }
 });
+
+test('Public proposal events and daily Telegram lead reminders enforce auth, validate tokens, and format Kyiv digests', async () => {
+  const {
+    buildDailyReminderDigestText,
+    computeReminderBuckets,
+    getKyivDateParts,
+  } = await import('../server/proposalsAndReminders.ts');
+
+  // 1. Protected CRM proposal & reminder endpoints require auth (401)
+  for (const [method, endpoint] of [
+    ['GET', '/api/crm/proposals/events'],
+    ['DELETE', `/api/crm/proposals/events/${'a'.repeat(40)}`],
+    ['GET', '/api/crm/reminders'],
+    ['POST', '/api/crm/reminders/config'],
+    ['POST', '/api/crm/reminders/sync'],
+    ['POST', '/api/crm/reminders/send-now'],
+  ] as const) {
+    const r = await fetch(`${baseUrl}${endpoint}`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: method === 'POST' ? '{}' : undefined,
+    });
+    assert.equal(r.status, 401, `Expected 401 on ${method} ${endpoint}`);
+  }
+
+  // 2. Public proposal event rejects short/invalid tokens and unknown events with 400
+  const badTokenRes = await fetch(`${baseUrl}/api/public/proposals/too-short/event`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event: 'viewed' }),
+  });
+  assert.equal(badTokenRes.status, 400);
+
+  const validToken = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
+  const badEvtRes = await fetch(`${baseUrl}/api/public/proposals/${validToken}/event`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event: 'hacked' }),
+  });
+  assert.equal(badEvtRes.status, 400);
+
+  // 3. Valid token records viewed and accepted events without requiring admin auth
+  const viewRes = await fetch(`${baseUrl}/api/public/proposals/${validToken}/event`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      event: 'viewed',
+      invoiceId: 'inv_test_1',
+      invoiceNumber: 'NX-2026-1001',
+      clientCompany: 'Кава Бар Київ',
+      totalAmount: 24000,
+    }),
+  });
+  assert.equal(viewRes.status, 200);
+  const viewJson = (await viewRes.json()) as { ok: boolean; viewedCount: number; accepted: boolean };
+  assert.equal(viewJson.ok, true);
+  assert.equal(viewJson.viewedCount, 1);
+  assert.equal(viewJson.accepted, false);
+
+  const acceptRes = await fetch(`${baseUrl}/api/public/proposals/${validToken}/event`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      event: 'accepted',
+      invoiceId: 'inv_test_1',
+      invoiceNumber: 'NX-2026-1001',
+      clientCompany: 'Кава Бар Київ',
+      totalAmount: 24000,
+      acceptedByName: 'Олена',
+      acceptedContact: '@olena_cafe',
+      acceptedComment: 'Стартуємо у понеділок',
+    }),
+  });
+  assert.equal(acceptRes.status, 200);
+  const acceptJson = (await acceptRes.json()) as { ok: boolean; accepted: boolean; acceptedAt: string };
+  assert.equal(acceptJson.ok, true);
+  assert.equal(acceptJson.accepted, true);
+  assert.ok(acceptJson.acceptedAt);
+
+  // 4. Kyiv timezone helper and reminder buckets/digest formatting
+  const kyiv = getKyivDateParts(new Date('2026-06-15T06:30:00.000Z'));
+  assert.equal(kyiv.dateStr, '2026-06-15');
+  assert.equal(kyiv.timeStr, '09:30');
+  assert.equal(kyiv.minutesSinceMidnight, 9 * 60 + 30);
+
+  const sampleLeads = [
+    {
+      id: 'l1',
+      companyName: 'Overdue Co',
+      contactInfo: '@overdue',
+      status: 'Переговори',
+      potentialAmount: 15000,
+      nextAction: 'Передзвонити',
+      reminderAt: '2026-06-14',
+      updatedAt: '2026-06-13T10:00:00.000Z',
+    },
+    {
+      id: 'l2',
+      companyName: 'Today Co',
+      contactInfo: '+380671112233',
+      status: 'Контакт',
+      potentialAmount: 22000,
+      nextAction: 'Надіслати бриф',
+      reminderAt: '2026-06-15',
+      updatedAt: '2026-06-14T10:00:00.000Z',
+    },
+    {
+      id: 'l3',
+      companyName: 'Stale KP Co',
+      contactInfo: '@stale_kp',
+      status: 'Пропозиція',
+      potentialAmount: 30000,
+      nextAction: '',
+      reminderAt: '',
+      updatedAt: '2026-06-10T10:00:00.000Z',
+    },
+  ];
+  const sampleConfig = {
+    enabled: true,
+    sendTimeKyiv: '09:00',
+    includeStaleProposals: true,
+    staleProposalDays: 3,
+    lastSentDateKyiv: '',
+    lastSentAt: '',
+    lastStatus: '',
+  };
+  const sampleNow = new Date('2026-06-15T06:30:00.000Z');
+  const buckets = computeReminderBuckets(sampleLeads, sampleConfig, sampleNow);
+
+  assert.equal(buckets.overdue.length, 1);
+  assert.equal(buckets.today.length, 1);
+  assert.equal(buckets.staleProposals.length, 1);
+
+  const digestText = buildDailyReminderDigestText(sampleLeads, sampleConfig, sampleNow);
+  assert.match(digestText, /Overdue Co/);
+  assert.match(digestText, /Today Co/);
+  assert.match(digestText, /Stale KP Co/);
+});
+
+test('Telegram polling backs off on timeout or HTTP 409/401 instead of spamming every 15 seconds', async () => {
+  const hunterMod = await import('../server/botLeadHunter.ts');
+  const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevChat = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  const originalFetch = globalThis.fetch;
+
+  try {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:TestBackoffBotToken';
+    process.env.TELEGRAM_ADMIN_CHAT_ID = '8873150893';
+    hunterMod.resetTelegramPollBackoffForTests();
+    assert.equal(hunterMod.isTelegramPollDue(), true);
+
+    globalThis.fetch = (async () => {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    }) as typeof fetch;
+
+    await hunterMod.pollTelegramBotCommands();
+    assert.equal(hunterMod.isTelegramPollDue(), false);
+
+    // Calling again during backoff must skip immediately without hitting fetch
+    let calledDuringBackoff = 0;
+    globalThis.fetch = (async () => {
+      calledDuringBackoff++;
+      return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+    }) as typeof fetch;
+    await hunterMod.pollTelegramBotCommands();
+    assert.equal(calledDuringBackoff, 0);
+
+    // After backoff clears and Telegram responds ok, polling resumes cleanly
+    hunterMod.resetTelegramPollBackoffForTests();
+    await hunterMod.pollTelegramBotCommands();
+    assert.equal(calledDuringBackoff, 1);
+    assert.equal(hunterMod.isTelegramPollDue(), true);
+  } finally {
+    hunterMod.resetTelegramPollBackoffForTests();
+    globalThis.fetch = originalFetch;
+    if (prevToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevToken;
+    if (prevChat === undefined) delete process.env.TELEGRAM_ADMIN_CHAT_ID;
+    else process.env.TELEGRAM_ADMIN_CHAT_ID = prevChat;
+  }
+});
+
+

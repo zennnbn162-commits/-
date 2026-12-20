@@ -357,3 +357,74 @@ export interface SafeDeleteInvoiceResponse {
   message: string;
 }
 
+export interface PublicProposalItem {
+  shareToken: string;
+  invoice_id: string;
+  lead_id: string;
+  invoice_number: string;
+  title: string;
+  client_company: string;
+  client_contact_name: string;
+  items: Array<{ name: string; amount: number }>;
+  total_amount: number;
+  proposal_text: string;
+  status: 'Чернетка' | 'Очікує оплати' | 'Оплачено';
+  valid_until: string;
+  studio_name: string;
+  studio_tagline: string;
+  studio_website: string;
+  studio_phone: string;
+  studio_telegram: string;
+  studio_instagram: string;
+  studio_email: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProposalActivityState {
+  token: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  clientCompany: string;
+  totalAmount: number;
+  viewedCount: number;
+  firstViewedAt: string;
+  lastViewedAt: string;
+  accepted: boolean;
+  acceptedAt: string;
+  acceptedByName: string;
+  acceptedContact: string;
+  acceptedComment: string;
+}
+
+export interface LeadReminderSnapshotItem {
+  id: string;
+  companyName: string;
+  contactInfo: string;
+  status: string;
+  potentialAmount: number;
+  nextAction: string;
+  reminderAt: string;
+  updatedAt: string;
+}
+
+export interface DailyReminderConfig {
+  enabled: boolean;
+  sendTimeKyiv: string;
+  includeStaleProposals: boolean;
+  staleProposalDays: number;
+  lastSentDateKyiv: string;
+  lastSentAt: string;
+  lastStatus: string;
+}
+
+export interface DailyReminderSummary {
+  config: DailyReminderConfig;
+  syncedAt: string;
+  totalTrackedLeads: number;
+  todayCount: number;
+  overdueCount: number;
+  staleProposalsCount: number;
+  todayKyiv: string;
+  nowTimeKyiv: string;
+}

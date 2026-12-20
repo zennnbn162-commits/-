@@ -11,6 +11,15 @@ import {
   type FirestoreCrmClient,
 } from '../firestoreRest.ts';
 import { logError } from '../logger.ts';
+import {
+  getDailyReminderSummary,
+  getProposalEventsSnapshot,
+  removeProposalEventByToken,
+  sendDailyReminderDigest,
+  SHARE_TOKEN_REGEX,
+  syncLeadsForDailyReminders,
+  updateDailyReminderConfig,
+} from '../proposalsAndReminders.ts';
 import { extractBearerToken, sanitizeText } from './utils.ts';
 
 export interface CrmRouterOptions {
@@ -152,6 +161,69 @@ export function createCrmRouter(options: CrmRouterOptions = {}): Router {
         code: 'CRM_INVOICE_DELETE_FAILED',
       });
     }
+  });
+
+  // Public proposal tracking & daily lead reminder controls
+  router.get('/api/crm/proposals/events', (_req: Request, res: Response) => {
+    res.json({ events: getProposalEventsSnapshot() });
+  });
+
+  router.delete('/api/crm/proposals/events/:token', async (req: Request, res: Response) => {
+    const token = sanitizeText(req.params.token, 80);
+    if (!SHARE_TOKEN_REGEX.test(token)) {
+      res.status(400).json({ error: 'Некоректний токен пропозиції.' });
+      return;
+    }
+    await removeProposalEventByToken(token);
+    res.json({ ok: true });
+  });
+
+  router.get('/api/crm/reminders', (_req: Request, res: Response) => {
+    res.json(getDailyReminderSummary());
+  });
+
+  router.post('/api/crm/reminders/config', async (req: Request, res: Response) => {
+    try {
+      await updateDailyReminderConfig({
+        enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+        sendTimeKyiv:
+          typeof req.body?.sendTimeKyiv === 'string' ? req.body.sendTimeKyiv : undefined,
+        includeStaleProposals:
+          typeof req.body?.includeStaleProposals === 'boolean'
+            ? req.body.includeStaleProposals
+            : undefined,
+        staleProposalDays:
+          req.body?.staleProposalDays !== undefined
+            ? Number(req.body.staleProposalDays)
+            : undefined,
+      });
+      res.json({ ok: true, summary: getDailyReminderSummary() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Не вдалося зберегти налаштування нагадувань.',
+      });
+    }
+  });
+
+  router.post('/api/crm/reminders/sync', async (req: Request, res: Response) => {
+    const leads = Array.isArray(req.body?.leads) ? req.body.leads : [];
+    const summary = await syncLeadsForDailyReminders(leads);
+    res.json({ ok: true, summary });
+  });
+
+  router.post('/api/crm/reminders/send-now', async (req: Request, res: Response) => {
+    if (Array.isArray(req.body?.leads)) {
+      await syncLeadsForDailyReminders(req.body.leads);
+    }
+    const result = await sendDailyReminderDigest('manual');
+    if (!result.sent) {
+      res.status(400).json({
+        error: result.reason || 'Не вдалося надіслати Telegram-звіт. Перевірте підключення бота.',
+        summary: result.summary,
+      });
+      return;
+    }
+    res.json({ ok: true, sent: true, summary: result.summary });
   });
 
   return router;

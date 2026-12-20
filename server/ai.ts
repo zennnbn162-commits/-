@@ -15,6 +15,41 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function isRetryableGeminiError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || status === 404) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNAVAILABLE|high demand|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|timeout|fetch failed|503|429|404|NOT_FOUND/i.test(
+    msg
+  );
+}
+
+async function generateWithResilience(
+  ai: GoogleGenAI,
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
+  modelOrder: string[] = ['gemini-helium', 'gemini-3.5-flash-lite']
+) {
+  let lastError: unknown;
+  for (let i = 0; i < modelOrder.length; i++) {
+    const model = modelOrder[i];
+    try {
+      return await ai.models.generateContent({
+        ...params,
+        model,
+      });
+    } catch (err) {
+      lastError = err;
+      if (i < modelOrder.length - 1 && isRetryableGeminiError(err)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Не вдалося отримати відповідь від Gemini API.');
+}
+
 export interface SalesAgentOutput {
   needsAnalysis: string;
   recommendedServices: string[];
@@ -64,12 +99,13 @@ ${catalogList}
 - НЕ вигадуй гарантій окупності, неіснуючих кейсів, вигаданого портфоліо чи цифр прибутку.
 - Пропонуй конкретний обсяг робіт, зрозумілі етапи та реалістичний стартовий крок.`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
+  const response = await generateWithResilience(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
         type: Type.OBJECT,
         properties: {
           needsAnalysis: {
@@ -116,7 +152,9 @@ ${catalogList}
         ],
       },
     },
-  });
+  },
+  ['gemini-helium', 'gemini-3.5-flash-lite']
+  );
 
   const raw = (response.text ?? '{}').trim();
   const parsed = parseJsonObject(raw);
@@ -439,13 +477,16 @@ export async function discoverPublicProspects(input: {
     hasSpecificNiche && keywordsList.length > 0 ? ` у сфері "${cleanNiche}"` : '';
 
   async function executeGroundedLookup(promptText: string) {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: promptText,
-      config: {
-        tools: [{ googleSearch: {} }],
+    const response = await generateWithResilience(
+      ai,
+      {
+        contents: promptText,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
       },
-    });
+      ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+    );
 
     const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
     const chunks = groundingMetadata?.groundingChunks || [];
@@ -488,9 +529,10 @@ export async function discoverPublicProspects(input: {
     if (rawText.length < 15 && foundSources.length === 0) return [];
 
     const sourcesContext = foundSources.map((s) => `- ${s.title}: ${s.uri}`).join('\n');
-    const structuredRes = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
-      contents: `Перетвори знайдені в пошуку компанії у структурований JSON-масив. Витягни КОЖНУ реальну компанію, заклад, ФОП або сервіс, який згаданий у тексті або джерелах нижче.
+    const structuredRes = await generateWithResilience(
+      ai,
+      {
+        contents: `Перетвори знайдені в пошуку компанії у структурований JSON-масив. Витягни КОЖНУ реальну компанію, заклад, ФОП або сервіс, який згаданий у тексті або джерелах нижче.
 НЕ вигадуй неіснуючі компанії, телефони чи сайти — використовуй лише факти з тексту та посилань. Якщо телефону немає, залиш phone порожнім рядком "".
 ${keywordsList.length > 0 ? `Ключові слова запиту: ${keywordsList.join(', ')}\n` : ''}
 Текст результатів пошуку:
@@ -532,7 +574,9 @@ ${sourcesContext || '(немає додаткових посилань)'}`,
           },
         },
       },
-    });
+      },
+      ['gemini-3.5-flash-lite', 'gemini-helium']
+    );
 
     return normalizeProspects(
       extractProspectsFromText(structuredRes.text ?? '[]'),
@@ -612,13 +656,16 @@ export async function discoverDemandSignals(input: {
 ]
 НЕ вигадуй неіснуючих замовників чи контактів.`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      tools: [{ googleSearch: {} }],
+  const response = await generateWithResilience(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
     },
-  });
+    ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+  );
 
   const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
   const chunks = groundingMetadata?.groundingChunks || [];
@@ -649,9 +696,10 @@ export async function discoverDemandSignals(input: {
 
   if (parsed.length === 0 && (rawText.length >= 15 || foundSources.length > 0)) {
     const sourcesContext = foundSources.map((s) => `- ${s.title}: ${s.uri}`).join('\n');
-    const structuredRes = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
-      contents: `Витягни реальні запити ЗАМОВНИКІВ (тих, хто шукає підрядника для створення сайту, бота, CRM, додатку, автоматизації) з тексту та джерел нижче у JSON-масив. Не додавай веб-студії-виконавці.
+    const structuredRes = await generateWithResilience(
+      ai,
+      {
+        contents: `Витягни реальні запити ЗАМОВНИКІВ (тих, хто шукає підрядника для створення сайту, бота, CRM, додатку, автоматизації) з тексту та джерел нижче у JSON-масив. Не додавай веб-студії-виконавці.
 НЕ вигадуй контакти.
 
 Текст:
@@ -688,7 +736,9 @@ ${sourcesContext || '(немає)'}`,
           },
         },
       },
-    });
+      },
+      ['gemini-3.5-flash-lite', 'gemini-helium']
+    );
     parsed = normalizeProspects(
       extractProspectsFromText(structuredRes.text ?? '[]'),
       'Запит клієнта',
@@ -730,25 +780,28 @@ export async function generateContentPack(input: {
 Цільова аудиторія: ${input.targetAudience}
 Тон комунікації: ${input.tone}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          headline: { type: Type.STRING, description: 'Сильний заголовок оферу.' },
-          telegramPost: { type: Type.STRING, description: 'Структурований пост для Telegram-каналу з чітким CTA.' },
-          instagramPost: { type: Type.STRING, description: 'Текст для Instagram-допису з гачком у першому рядку.' },
-          tiktokScript: { type: Type.STRING, description: 'Сценарій короткого відео TikTok/Reels (0-3с хук, суть, CTA).' },
-          adCopy: { type: Type.STRING, description: 'Короткий конверсійний текст для таргетованої реклами.' },
-          hashtags: { type: Type.STRING, description: 'Релевантні хештеги через пробіл.' },
+  const response = await generateWithResilience(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            headline: { type: Type.STRING, description: 'Сильний заголовок оферу.' },
+            telegramPost: { type: Type.STRING, description: 'Структурований пост для Telegram-каналу з чітким CTA.' },
+            instagramPost: { type: Type.STRING, description: 'Текст для Instagram-допису з гачком у першому рядку.' },
+            tiktokScript: { type: Type.STRING, description: 'Сценарій короткого відео TikTok/Reels (0-3с хук, суть, CTA).' },
+            adCopy: { type: Type.STRING, description: 'Короткий конверсійний текст для таргетованої реклами.' },
+            hashtags: { type: Type.STRING, description: 'Релевантні хештеги через пробіл.' },
+          },
+          required: ['headline', 'telegramPost', 'instagramPost', 'tiktokScript', 'adCopy', 'hashtags'],
         },
-        required: ['headline', 'telegramPost', 'instagramPost', 'tiktokScript', 'adCopy', 'hashtags'],
       },
     },
-  });
+    ['gemini-helium', 'gemini-3.5-flash-lite']
+  );
 
   const raw = (response.text ?? '{}').trim();
   const parsed = parseJsonObject(raw);
@@ -767,14 +820,17 @@ export async function runNexoraAssistant(input: {
   contextSummary?: string;
 }): Promise<string> {
   const ai = getAiClient();
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `${input.contextSummary ? `Контекст бізнесу:\n${input.contextSummary}\n\n` : ''}Запит користувача:\n${input.prompt}`,
-    config: {
-      systemInstruction:
-        'Ти — технічний та бізнес-асистент екосистеми NEXORA DIGITAL LAB. Відповідай українською мовою чітко, практично, структуровано, з фокусом на залучення клієнтів, автоматизацію та комерційний результат.',
+  const response = await generateWithResilience(
+    ai,
+    {
+      contents: `${input.contextSummary ? `Контекст бізнесу:\n${input.contextSummary}\n\n` : ''}Запит користувача:\n${input.prompt}`,
+      config: {
+        systemInstruction:
+          'Ти — технічний та бізнес-асистент екосистеми NEXORA DIGITAL LAB. Відповідай українською мовою чітко, практично, структуровано, з фокусом на залучення клієнтів, автоматизацію та комерційний результат.',
+      },
     },
-  });
+    ['gemini-helium', 'gemini-3.5-flash-lite']
+  );
   return response.text || 'Відповідь не сформовано.';
 }
 
@@ -801,29 +857,32 @@ export async function generateBannerCopy(input: {
 Ключова пропозиція: ${input.offer}
 Цільова аудиторія: ${input.targetAudience || 'Підприємці та власники бізнесу в Україні'}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          badge: { type: Type.STRING, description: 'Короткий бейдж зверху (2-4 слова).' },
-          headline: { type: Type.STRING, description: 'Потужний заголовок для банера (4-8 слів).' },
-          subheadline: { type: Type.STRING, description: 'Короткий підзаголовок з цінністю (8-15 слів).' },
-          bullets: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Рівно 3 короткі переваги по 3-6 слів кожна.',
+  const response = await generateWithResilience(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            badge: { type: Type.STRING, description: 'Короткий бейдж зверху (2-4 слова).' },
+            headline: { type: Type.STRING, description: 'Потужний заголовок для банера (4-8 слів).' },
+            subheadline: { type: Type.STRING, description: 'Короткий підзаголовок з цінністю (8-15 слів).' },
+            bullets: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: 'Рівно 3 короткі переваги по 3-6 слів кожна.',
+            },
+            ctaText: { type: Type.STRING, description: 'Текст кнопки дії (2-3 слова).' },
+            hashtags: { type: Type.STRING, description: '4-5 хештегів через пробіл.' },
           },
-          ctaText: { type: Type.STRING, description: 'Текст кнопки дії (2-3 слова).' },
-          hashtags: { type: Type.STRING, description: '4-5 хештегів через пробіл.' },
+          required: ['badge', 'headline', 'subheadline', 'bullets', 'ctaText', 'hashtags'],
         },
-        required: ['badge', 'headline', 'subheadline', 'bullets', 'ctaText', 'hashtags'],
       },
     },
-  });
+    ['gemini-helium', 'gemini-3.5-flash-lite']
+  );
 
   const parsed = parseJsonObject((response.text ?? '{}').trim());
   const bullets = Array.isArray(parsed.bullets)
